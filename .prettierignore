@@ -1,0 +1,16 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+build/
+
+# Test coverage
+coverage/
+
+# Generated files
+*.tsbuildinfo
+pnpm-lock.yaml
+
+# Cache directories
+.cache/

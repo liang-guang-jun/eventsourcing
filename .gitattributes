@@ -1,0 +1,16 @@
+# Normalize text files and use LF line endings
+* text=auto eol=lf
+
+# Use CRLF line endings for Windows scripts
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Treat binary files as binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.pdf binary
+*.woff binary
+*.woff2 binary

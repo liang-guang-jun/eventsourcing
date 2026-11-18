@@ -1,0 +1,49 @@
+{
+  // Use LF line endings for all files
+  "files.eol": "\n",
+
+  // Automatically format files on save
+  "editor.formatOnSave": true,
+
+  // Use Prettier as the default formatter
+  "editor.defaultFormatter": "esbenp.prettier-vscode",
+
+  // TypeScript formatting
+  "[typescript]": {
+    "editor.defaultFormatter": "esbenp.prettier-vscode",
+    "editor.formatOnSave": true
+  },
+
+  // JavaScript formatting
+  "[javascript]": {
+    "editor.defaultFormatter": "esbenp.prettier-vscode"
+  },
+
+  // JSON formatting
+  "[json]": {
+    "editor.defaultFormatter": "esbenp.prettier-vscode"
+  },
+
+  // JSON with comments formatting
+  "[jsonc]": {
+    "editor.defaultFormatter": "esbenp.prettier-vscode"
+  },
+
+  // Automatically apply ESLint fixes on save
+  "editor.codeActionsOnSave": {
+    "source.fixAll.eslint": "explicit"
+  },
+
+  // Remove trailing whitespace
+  "files.trimTrailingWhitespace": true,
+
+  // Ensure files end with exactly one newline
+  "files.insertFinalNewline": true,
+  "files.trimFinalNewlines": true,
+
+  // Use the workspace TypeScript installation
+  "typescript.tsdk": "node_modules/typescript/lib",
+
+  // Use the workspace Prettier installation
+  "prettier.prettierPath": "./node_modules/prettier"
+}
