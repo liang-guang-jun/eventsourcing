@@ -45,3 +45,11 @@ Thumbs.db
 *.swp
 *.swo
 *~
+
+# Next.js example
+examples/nextjs/.next/
+examples/nextjs/out/
+examples/nextjs/data/*.db
+examples/nextjs/data/*.db-*
+examples/nextjs/package-lock.json
+

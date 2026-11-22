@@ -1,0 +1,510 @@
+# eventsourcing
+
+Event sourcing for TypeScript with async-first SQLite and PostgreSQL persistence.
+
+This library is a TypeScript take on the ideas in Python's
+[`eventsourcing`](https://github.com/pyeventsourcing/eventsourcing) package:
+
+- event-sourced aggregates with optimistic concurrency
+- an application notification log backed by the same transaction as the events
+- repositories, snapshots, and schema upcasting
+- process applications with idempotent tracking
+- projections and a single-process system runner
+- SQLite and PostgreSQL adapters behind one configuration-driven API
+
+The domain layer is plain TypeScript. The SQL implementation uses
+[Kysely](https://kysely.dev/) as a type-safe SQL layer, so switching databases is
+a configuration change rather than a rewrite.
+
+## Status
+
+This is an early `0.1.0` implementation focused on correctness and a small
+surface area. The included Next.js example exercises the full stack. See
+[Limitations](#limitations) before using it in production.
+
+The P0 declarative layer is implemented: `@aggregate`, `@event`, generated event
+types, created-event methods, `originatorTopic`, repository resolution by id,
+`initialVersion`, `createId`, and branded string ids.
+
+## Install
+
+```bash
+npm install eventsourcing kysely
+# SQLite:
+npm install @libsql/client @libsql/kysely-libsql
+# PostgreSQL:
+npm install pg
+```
+
+`pg` and the libsql packages are optional peer dependencies. Adapters are loaded
+lazily, so a SQLite-only app does not need `pg` installed (and vice versa).
+
+## Quickstart
+
+```ts
+import {
+  Application,
+  SnapshotAggregate,
+  createPersistence,
+  defineEvent,
+  on,
+  type DomainEvent,
+} from "eventsourcing";
+
+const Opened = defineEvent<{ owner: string }>("bank.AccountOpened");
+const Deposited = defineEvent<{ amountCents: number }>("bank.MoneyDeposited");
+
+class Account extends SnapshotAggregate<{ owner: string; balanceCents: number }> {
+  static readonly topic = "bank.Account";
+  static readonly snapshotEvery = 10;
+
+  owner = "";
+  balanceCents = 0;
+
+  constructor(id: string) {
+    super(id);
+  }
+
+  static open<T extends Account>(this: new (id: string) => T, id: string, owner: string): T {
+    const account = new this(id);
+    account.trigger(Opened, { owner });
+    return account;
+  }
+
+  deposit(amountCents: number): void {
+    this.trigger(Deposited, { amountCents });
+  }
+
+  @on(Opened)
+  private whenOpened(event: DomainEvent<{ owner: string }>) {
+    this.owner = event.data.owner;
+  }
+
+  @on(Deposited)
+  private whenDeposited(event: DomainEvent<{ amountCents: number }>) {
+    this.balanceCents += event.data.amountCents;
+  }
+
+  protected captureState() {
+    return { owner: this.owner, balanceCents: this.balanceCents };
+  }
+
+  protected restoreState(state: { owner: string; balanceCents: number }) {
+    this.owner = state.owner;
+    this.balanceCents = state.balanceCents;
+  }
+}
+
+const persistence = await createPersistence({
+  dialect: "sqlite",
+  url: "file:./data/app.db",
+});
+
+const app = new Application({
+  name: "Accounts",
+  persistence,
+  // `aggregates` is enough: every @on/@event topic is registered automatically.
+  aggregates: [Account],
+});
+
+const account = Account.open(crypto.randomUUID(), "Alice");
+await app.save(account);
+
+account.deposit(10_000);
+await app.save(account);
+
+const loaded = await app.repository.get(Account, account.id);
+console.log(loaded.balanceCents); // 10000
+```
+
+Switch to PostgreSQL by changing the persistence configuration:
+
+```ts
+const persistence = await createPersistence({
+  dialect: "postgres",
+  connectionString: process.env.DATABASE_URL,
+  schema: "bank",
+});
+```
+
+## Core model
+
+The library uses two ordered sequences and one transactional join:
+
+```
+aggregate stream: (originator_id, originator_version) -> stored_events
+notification log: every stored event also gets a notification_id
+tracking:         (application_name, notification_id) written with output events
+```
+
+- The unique key `(originator_id, originator_version)` provides optimistic
+  concurrency. A duplicate insert becomes `ConcurrencyError`.
+- `notification_id` is the global position used by followers and projections.
+- `tracking` is a single row per consumer, advanced with an upsert. Replaying a
+  notification is a no-op.
+
+### Aggregates
+
+- Subclass `Aggregate` with a constructor that accepts only the aggregate id.
+- Create instances through `Aggregate.create()` or static factories. Do not
+  trigger events from the constructor.
+- `trigger(eventType, data)` applies the event immediately and queues it in the
+  pending list.
+- `@on(EventType)` marks a projector. Handler errors leave the aggregate at its
+  previous version and do not queue the event.
+- `snapshotEvery` plus `toSnapshot()` / `fromSnapshot()` enables snapshots.
+
+### Declarative aggregates (`@aggregate` / `@event`)
+
+The P0 syntax layer supports Python-like declarations:
+
+```ts
+const Registered = defineEvent<{ name: string }>("dogs.Registered");
+
+@aggregate({ topic: "dogs.Dog", created: "register" })
+class Dog extends Aggregate {
+  name = "";
+  tricks: string[] = [];
+
+  @event(Registered)
+  register(payload: { name: string }): void {
+    this.name = payload.name;
+  }
+
+  @event({ name: "TrickAdded", fields: ["trick"] })
+  addTrick(trick: string): void {
+    this.tricks.push(trick);
+  }
+}
+
+const dog = Dog.create({ name: "Fido" });
+dog.addTrick("roll over");
+await app.save(dog);
+
+const loaded = await app.repository.get<Dog>(dog.id);
+```
+
+Rules and behavior:
+
+- The decorated method body is the projector. It runs when the event is
+  triggered and again when the stream is replayed. Keep it deterministic and
+  free of external I/O.
+- Without `fields`, the command must receive a single object payload. With
+  `fields`, positional arguments are mapped to named event fields. TypeScript
+  has no runtime parameter names, so this mapping is explicit.
+- `@event("Name")` or bare `@event` generates an event type with topic
+  `${aggregateTopic}.${Name}`. Use `@event(EventClass)` or `{ topic }` for a
+  stable explicit topic.
+- `@aggregate({ created: "register" })` makes `Dog.create(data, { id })` invoke
+  that method. `@event({ created: true })` also marks a created method.
+- The first event of every stream stores `meta.originatorTopic`, so
+  `repository.get(id)` / `getById(id)` can resolve the aggregate class.
+  Explicit `get(AggregateClass, id)` always works.
+- `@aggregate({ initialVersion: 0 })` changes the created-event version.
+  `createId` supplies a custom id generator. Branded string IDs are supported
+  via `Aggregate<MyId>`.
+- `AggregateCreated` / `defineCreatedEvent` are available when you want an
+  explicit created-event marker.
+- A subclass static method named `create` shadows `Aggregate.create`; rename
+  custom factories or call the base static method explicitly.
+
+### Applications
+
+`Application` owns an event store, a repository, and a notification log.
+
+```ts
+const recordings = await app.save(account);
+const loaded = await app.repository.get(Account, account.id, { version: 3 });
+const notifications = await app.notificationLog.select({ limit: 50 });
+```
+
+`save()` writes all pending events from all supplied aggregates in one
+transaction. Snapshots are taken after the events commit.
+
+### Process applications
+
+```ts
+import { ProcessApplication, on, type DomainEvent, type ProcessingContext } from "eventsourcing";
+
+class Audit extends ProcessApplication {
+  @on(Deposited)
+  async whenDeposited(event: DomainEvent<{ amountCents: number }>, context: ProcessingContext) {
+    // Load or create your own aggregate, collect it, and the library writes
+    // its events and the tracking position in one transaction.
+    context.collect(auditLog);
+  }
+}
+```
+
+`Follower` consumes another application's notification log. `ProcessApplication`
+is a `Follower` that also notifies downstream applications. `System` wires a DAG
+of applications:
+
+```ts
+import { SingleThreadedRunner, System } from "eventsourcing";
+
+// Classes: the runner needs a factory.
+const system = new System({ pipes: [[Ledger, Audit, Reporting]] });
+const runner = new SingleThreadedRunner(system, {
+  createApplication: (ctor) => new ctor({ name: ctor.name, persistence }),
+  pollIntervalMs: 250,
+});
+
+// Or instances, when the process already owns them: no factory at all.
+const instances = new System({ pipes: [[ledger, audit, reporting]] });
+const runner2 = new SingleThreadedRunner(instances, { pollIntervalMs: 250 });
+
+await runner.start();
+await runner2.start();
+
+// Both wait for the *persisted* tracking position, so it is a real
+// read-your-writes boundary.
+await audit.waitFor(notificationId, { timeoutMs: 5_000 });
+await balances.waitFor(notificationId, 5_000); // ProjectionRunner
+```
+
+Leaders notify followers in-process after commit; polling is the fallback for
+restart recovery and missed notifications.
+
+### Projections
+
+A `Projection` is a non-event-sourced read model. Handlers receive a `Tx` that
+can write to the same database transaction as the tracking position:
+
+```ts
+class Balances extends Projection {
+  @on(Deposited)
+  async whenDeposited(event: DomainEvent<{ amountCents: number }>, context: ProjectionContext) {
+    const db = context.tx.db; // Kysely transaction for SQL adapters
+    // update a read-model table
+  }
+}
+
+const runner = new ProjectionRunner(new Balances(), {
+  source: app,
+  // `persistence` is inferred from the source; pass it only for a separate database.
+  startFrom: "beginning",
+  pollIntervalMs: 250,
+});
+await runner.start();
+```
+
+If the read model lives in a different database, pass `persistence` explicitly and
+make handlers idempotent: delivery is at-least-once. Type the read model once and
+`persistence.db` needs no cast:
+
+```ts
+interface BalancesSchema {
+  balances: { account_id: string; balance_cents: number };
+}
+
+const persistence = await createPersistence<BalancesSchema>({
+  dialect: "sqlite",
+  url: "file:./data/app.db",
+});
+
+await sql<BalanceRow>`SELECT * FROM balances`.execute(persistence.db!);
+```
+
+## Serialization and evolution
+
+Events are stored as `topic` + encoded `state`. The default `JsonTranscoder`
+supports JSON values plus `Date` and `bigint`. UUIDs and decimals should be
+stored as strings.
+
+Each event type has a stable topic string and a schema version:
+
+```ts
+const Deposited = defineEvent<{ amountCents: number; currency: string }>("bank.MoneyDeposited", {
+  schemaVersion: 2,
+  // Validated before an event is written and after upcasting.
+  schema: (data) => typeof (data as { amountCents?: unknown }).amountCents === "number",
+  // Contiguous chain: each step migrates exactly one version.
+  upcast: [
+    { fromVersion: 1, toVersion: 2, upcast: (data) => ({ ...(data as object), currency: "USD" }) },
+  ],
+});
+```
+
+Never derive a topic from a class name or file path. A non-contiguous chain is
+rejected at definition time, not on the first replay.
+
+## Configuration
+
+```ts
+interface PersistenceConfig {
+  dialect: 'sqlite' | 'postgres';
+  // SQLite
+  url?: string;
+  tablePrefix?: string;
+  busyTimeoutMs?: number;
+  journalMode?: 'WAL' | 'DELETE' | ...;
+  // PostgreSQL
+  connectionString?: string;
+  host?: string;
+  port?: number;
+  user?: string;
+  password?: string;
+  database?: string;
+  schema?: string;
+  pool?: PoolConfig;
+  advisoryLock?: boolean;
+  lockTimeoutMs?: number;
+  // Both
+  createTables?: boolean;
+}
+```
+
+`createTables` defaults to `true` for development. For production, run
+`ensureSchema()` yourself or manage the tables with your migration tool.
+
+### Application options worth knowing
+
+```ts
+const app = new Application({
+  persistence,
+  aggregates: [Account], // topics are derived from these
+  clock: () => now, // one injectable clock for all event timestamps
+});
+
+await app.saveWithOptions([account], { commitId: requestId }); // idempotent commit
+```
+
+| Option                               | Why                                                                          |
+| ------------------------------------ | ---------------------------------------------------------------------------- |
+| `aggregates`                         | Derives the topic registry; no parallel `topics` list to keep in sync.       |
+| `clock`                              | Deterministic tests and business-time; feeds both envelopes and the mapper.  |
+| `saveWithOptions(..., { commitId })` | A retried request returns the original rows instead of appending duplicates. |
+| `persistence: Persistence<TSchema>`  | Read-model queries need no `as Kysely<...>` cast.                            |
+
+Errors are typed, so a transport layer can map them without matching strings:
+
+| Error                                      | Meaning                               | Typical status |
+| ------------------------------------------ | ------------------------------------- | -------------- |
+| `DomainInvariantError` (+ `isDomainError`) | The business refuses the command      | 409 / 422      |
+| `ConfigurationError`                       | Contradictory or incomplete wiring    | 500            |
+| `IllegalStateError`                        | Call made in a forbidden state        | 500            |
+| `ConcurrencyError`                         | Two writers raced on one stream       | 409            |
+| `WaitTimeoutError`                         | Tracking position not reached in time | 503 / 504      |
+
+## Schema
+
+SQLite:
+
+```sql
+CREATE TABLE stored_events (
+  notification_id INTEGER PRIMARY KEY AUTOINCREMENT,
+  originator_id TEXT NOT NULL,
+  originator_version INTEGER NOT NULL,
+  topic TEXT NOT NULL,
+  state BLOB NOT NULL
+);
+CREATE UNIQUE INDEX stored_events_originator_idx
+  ON stored_events (originator_id, originator_version);
+
+CREATE TABLE stored_snapshots (
+  originator_id TEXT NOT NULL,
+  originator_version INTEGER NOT NULL,
+  topic TEXT NOT NULL,
+  state BLOB NOT NULL,
+  PRIMARY KEY (originator_id, originator_version)
+) WITHOUT ROWID;
+
+CREATE TABLE tracking (
+  application_name TEXT PRIMARY KEY,
+  notification_id INTEGER NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE stored_commits (
+  commit_id TEXT PRIMARY KEY,
+  notification_ids TEXT NOT NULL
+) WITHOUT ROWID;
+```
+
+PostgreSQL uses `bigserial` for `notification_id`, `bytea` for `state`, a unique
+index on `notification_id`, a single-row `tracking` table, and the same
+`stored_commits` ledger (written in the same transaction as its events).
+
+### Write ordering
+
+PostgreSQL `bigserial` values are allocated, not committed, in order. A naive
+insert can let a later transaction commit first, which would let a projection
+skip an earlier committed event. The adapter prevents this by taking a
+transaction-scoped advisory lock before allocating notification ids:
+
+```sql
+SELECT pg_advisory_xact_lock(hashtextextended('eventsourcing:public.stored_events', 0));
+```
+
+This makes the notification log single-writer per event table. That is the price
+of a totally ordered log. SQLite is already single-writer; the adapter serializes
+writes in-process and enables WAL plus a busy timeout for file databases.
+
+## Repository layout
+
+- `src/` — the library source
+- `tests/` — the library test suite
+- `examples/nextjs` — a full Next.js app using the library
+
+```bash
+npm install
+npm test
+npm run build
+npm run example
+```
+
+The example installs a local copy of the built package with
+`npm --prefix examples/nextjs install --install-links`, which mirrors a real
+downstream install instead of symlinking the repository root. If you change the
+library, run `npm run example:install` (or `npm run example`) to refresh the copy.
+
+## Scripts
+
+```bash
+npm install
+npm run dev              # tsup --watch
+npm run lint             # ESLint
+npm run format           # Prettier
+npm run format:check
+npm test                 # library test suite
+npm run typecheck        # library
+npm run typecheck:example
+npm run build            # build the library
+npm run example:install  # build, then install a fresh copy into the example
+npm run example          # setup and run the Next.js example on :3100
+npm run example:build    # setup and production-build the example
+```
+
+## Tooling
+
+The repository reuses the base tooling from `main`: TypeScript + tsup,
+Prettier, ESLint, `.vscode` settings, and `.gitattributes`. The implementation,
+package exports, SQL adapters, and the Next.js example remain specific to v2.
+The example is intentionally ignored by the root ESLint config because it has
+its own Next.js toolchain.
+
+The test suite includes the same persistence contract against the in-memory,
+SQLite (libsql), and PostgreSQL (PGlite) adapters.
+
+## Limitations
+
+- Single-process runner only. Use a PostgreSQL advisory lock (or a dedicated
+  worker) if you need leader election across processes.
+- SQLite is intended for a single process. It is not a multi-writer database.
+- No aggregate instance cache in v1. A generic JavaScript deep copy loses class
+  prototypes and `#private` fields.
+- Compression and encryption have interfaces but no built-in implementations.
+- P1/P2 parity items are still missing: automatic snapshots and snapshot
+  upcasting, aggregate cache, `EventSourcedLog`, `EventSourcedProjection`,
+  `ApplicationSubscription` / PostgreSQL `LISTEN/NOTIFY`,
+  `TrackingRecorder.wait`, multi-threaded/multi-process runners, built-in
+  compression/encryption, the HTTP notification-log interface, and DCB.
+- Event payload validation is not enforced at runtime; use explicit schemas if
+  you need it.
+- The PostgreSQL adapter stores aggregate ids as `text`. Use UUID strings if you
+  want UUID semantics.
+
+## License
+
+MIT. The architecture is inspired by the BSD-licensed Python `eventsourcing`
+package; no Python source is copied.

@@ -1,0 +1,153 @@
+import type { NotificationLog } from "../application/notification-log.js";
+import { ConfigurationError, IllegalStateError, WaitTimeoutError } from "../domain/errors.js";
+import type { Mapper } from "../persistence/mapper.js";
+import type { Persistence } from "../persistence/types.js";
+import { delay } from "../util/delay.js";
+import type { Projection } from "./projection.js";
+
+export type ProjectionStart = "beginning" | "now" | number;
+
+export interface ProjectionSource {
+  readonly notificationLog: NotificationLog;
+  readonly mapper: Mapper;
+  /** The leader's persistence, which is also where the tracking row lives by default. */
+  readonly persistence?: Persistence;
+}
+
+export interface ProjectionRunnerOptions {
+  readonly source: ProjectionSource;
+  /**
+   * Read-model store. Optional when `source` is an `Application`/`Follower`, whose persistence
+   * is used; pass it explicitly only when the view lives in a different database.
+   */
+  readonly persistence?: Persistence;
+  readonly startFrom?: ProjectionStart;
+  readonly pollIntervalMs?: number;
+  readonly batchSize?: number;
+  readonly topics?: readonly string[];
+  readonly signal?: AbortSignal;
+  readonly onError?: (error: unknown, projectionName: string) => void;
+}
+
+export class ProjectionRunner {
+  private readonly projection: Projection;
+  private readonly options: ProjectionRunnerOptions;
+  private readonly persistence: Persistence;
+  private readonly controller = new AbortController();
+  private readonly signal: AbortSignal;
+  private loopPromise: Promise<void> | undefined;
+  private started = false;
+
+  constructor(projection: Projection, options: ProjectionRunnerOptions) {
+    this.projection = projection;
+    this.options = options;
+
+    // The tracking row normally lives next to the source's events; a separate read-model
+    // database only needs `persistence` when the caller says so explicitly.
+    const persistence = options.persistence ?? options.source.persistence;
+    if (persistence === undefined) {
+      throw new ConfigurationError(
+        `Projection "${projection.name}" needs a persistence for its tracking rows: pass ` +
+          "`persistence` explicitly when the source does not expose one",
+      );
+    }
+    this.persistence = persistence;
+
+    this.signal = options.signal
+      ? AbortSignal.any([options.signal, this.controller.signal])
+      : this.controller.signal;
+  }
+
+  async start(): Promise<void> {
+    if (this.started) {
+      throw new IllegalStateError(`Projection runner "${this.projection.name}" already started`);
+    }
+    this.started = true;
+
+    const start = await this.resolveStart();
+    this.loopPromise = this.runLoop(start);
+  }
+
+  async stop(): Promise<void> {
+    this.controller.abort();
+    await this.loopPromise;
+    this.started = false;
+  }
+
+  async waitFor(notificationId: number, timeoutMs = 5000): Promise<void> {
+    const startedAt = Date.now();
+    for (;;) {
+      // No tracking row yet means "nothing processed", i.e. position 0.
+      const current = (await this.persistence.maxTrackingId(this.projection.name)) ?? 0;
+      if (current >= notificationId) {
+        return;
+      }
+      if (Date.now() - startedAt > timeoutMs) {
+        throw new WaitTimeoutError(this.projection.name, notificationId, current);
+      }
+      await delay(10);
+    }
+  }
+
+  private async resolveStart(): Promise<number> {
+    const current = await this.persistence.maxTrackingId(this.projection.name);
+    if (current !== null) {
+      return current + 1;
+    }
+
+    switch (this.options.startFrom ?? "beginning") {
+      case "beginning":
+        return 1;
+      case "now":
+        return (await this.options.source.notificationLog.maxNotificationId()) + 1;
+      default:
+        return this.options.startFrom as number;
+    }
+  }
+
+  private async runLoop(start: number): Promise<void> {
+    let position = start;
+    const batchSize = this.options.batchSize ?? 100;
+    const pollIntervalMs = this.options.pollIntervalMs ?? 500;
+    const topics = this.options.topics ?? this.projection.topics;
+
+    while (!this.signal.aborted) {
+      try {
+        const notifications = await this.options.source.notificationLog.select({
+          start: position,
+          limit: batchSize,
+          ...(topics !== undefined ? { topics } : {}),
+        });
+
+        if (notifications.length === 0) {
+          await delay(pollIntervalMs, this.signal);
+          continue;
+        }
+
+        for (const notification of notifications) {
+          const tracking = {
+            applicationName: this.projection.name,
+            notificationId: notification.id,
+          };
+
+          await this.persistence.transaction(async (tx) => {
+            const advanced = await tx.recordTracking(tracking);
+            if (!advanced) {
+              return;
+            }
+            const event = await this.options.source.mapper.toDomainEvent(notification);
+            await this.projection.processEvent(event, { tracking, tx });
+          });
+
+          position = notification.id + 1;
+        }
+      } catch (error) {
+        if (this.signal.aborted) {
+          break;
+        }
+        this.options.onError?.(error, this.projection.name);
+        await delay(pollIntervalMs, this.signal);
+      }
+    }
+  }
+}

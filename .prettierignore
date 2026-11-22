@@ -14,3 +14,14 @@ pnpm-lock.yaml
 
 # Cache directories
 .cache/
+
+# Local package manager and example artifacts
+package-lock.json
+examples/nextjs/.next/
+examples/nextjs/out/
+examples/nextjs/package-lock.json
+examples/nextjs/data/
+
+# IDE JSONC settings
+.vscode/
+
