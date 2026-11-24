@@ -1,4 +1,5 @@
 import { prepareAggregate } from "../domain/aggregate-decorator.js";
+import { isSnapshotAggregate } from "../domain/snapshot-aggregate.js";
 import { AggregateRegistry, resolveAggregate } from "../domain/aggregate-registry.js";
 import type { Aggregate, AggregateConstructor } from "../domain/aggregate.js";
 import { ConfigurationError, IllegalStateError } from "../domain/errors.js";
@@ -233,7 +234,7 @@ export class Application {
           `Aggregate "${ctor.name}" must define a static topic to take snapshots`,
         );
       }
-      if (typeof (aggregate as { toSnapshot?: unknown }).toSnapshot !== "function") {
+      if (!isSnapshotAggregate(ctor)) {
         throw new ConfigurationError(
           `Aggregate "${ctor.name}" must extend SnapshotAggregate to take snapshots`,
         );
@@ -257,6 +258,9 @@ export class Application {
       if (aggregate.currentVersion % interval !== 0) {
         continue;
       }
+      if (!isSnapshotAggregate(ctor)) {
+        continue;
+      }
 
       const snapshotable = aggregate as unknown as {
         toSnapshot: () => unknown;
@@ -271,6 +275,7 @@ export class Application {
           originatorId: aggregate.id,
           originatorVersion: aggregate.currentVersion,
           topic,
+          schemaVersion: ctor.snapshotSchemaVersion ?? 1,
           state: snapshotable.toSnapshot(),
           ...(aggregate.modifiedAt !== undefined ? { timestamp: aggregate.modifiedAt } : {}),
         });

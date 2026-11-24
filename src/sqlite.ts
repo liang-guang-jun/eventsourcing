@@ -1,6 +1,6 @@
 import { LibsqlDialect, libsql } from "@libsql/kysely-libsql";
 import { Kysely, sql } from "kysely";
-import { ConcurrencyError } from "./domain/errors.js";
+import { ConcurrencyError, IllegalStateError } from "./domain/errors.js";
 import type {
   AppendOptions,
   Notification,
@@ -15,6 +15,7 @@ import type {
 import { readCommit, writeCommit } from "./sql/commit-ledger.js";
 import {
   assertTablePrefix,
+  chunk,
   isSqliteUniqueViolation,
   quoteIdentifier,
   rowToStoredEvent,
@@ -125,11 +126,43 @@ export class SqlitePersistence implements Persistence {
     events: readonly StoredEvent[],
     options?: AppendOptions,
   ): Promise<{ notificationIds: number[]; tracking: TrackingResult }> {
-    return this.writeMutex.run(() =>
-      this.db.transaction().execute(async (trx) => {
-        // A retried commit returns the first attempt's rows instead of appending again.
+    try {
+      return await this.writeMutex.run(() =>
+        this.db.transaction().execute(async (trx) => {
+          // A retried commit returns the first attempt's rows instead of appending again.
+          if (options?.commitId !== undefined) {
+            const replay = await readCommit(trx, this.tables.commits, options.commitId);
+            if (replay !== undefined) {
+              return {
+                notificationIds: replay,
+                tracking: options.tracking ? "recorded" : "not-applicable",
+              };
+            }
+          }
+
+          if (options?.tracking) {
+            const advanced = await this.recordTracking(trx, options.tracking);
+            if (!advanced) {
+              return { notificationIds: [], tracking: "already-processed" };
+            }
+          }
+
+          const notificationIds = await this.insertEvents(trx, events);
+
+          if (options?.commitId !== undefined) {
+            await writeCommit(trx, this.tables.commits, options.commitId, notificationIds);
+          }
+
+          return {
+            notificationIds,
+            tracking: options?.tracking ? "recorded" : "not-applicable",
+          };
+        }),
+      );
+    } catch (error) {
+      if (isSqliteUniqueViolation(error)) {
         if (options?.commitId !== undefined) {
-          const replay = await readCommit(trx, this.tables.commits, options.commitId);
+          const replay = await readCommit(this.db, this.tables.commits, options.commitId);
           if (replay !== undefined) {
             return {
               notificationIds: replay,
@@ -137,49 +170,95 @@ export class SqlitePersistence implements Persistence {
             };
           }
         }
+        const conflict = events.length === 1 ? events[0]! : await this.findConflict(events);
+        throw new ConcurrencyError(conflict.originatorId, conflict.originatorVersion, {
+          cause: error,
+        });
+      }
+      throw error;
+    }
+  }
 
-        if (options?.tracking) {
-          const advanced = await this.recordTracking(trx, options.tracking);
-          if (!advanced) {
-            return { notificationIds: [], tracking: "already-processed" };
-          }
-        }
+  /** Single-writer SQLite: a multi-row statement allocates rowids in input order. */
+  private async insertEvents(trx: Kysely<any>, events: readonly StoredEvent[]): Promise<number[]> {
+    if (events.length === 0) {
+      return [];
+    }
+    if (events.length === 1) {
+      return this.insertOneByOne(trx, events);
+    }
 
-        const notificationIds: number[] = [];
-        for (const event of events) {
-          try {
-            const result = await sql<{ notification_id: number }>`
-              INSERT INTO ${sql.id(this.tables.events)}
-                (originator_id, originator_version, topic, state)
-              VALUES (
-                ${event.originatorId},
-                ${event.originatorVersion},
-                ${event.topic},
-                ${event.state}
-              )
-              RETURNING notification_id
-            `.execute(trx);
-            notificationIds.push(Number(result.rows[0]!.notification_id));
-          } catch (error) {
-            if (isSqliteUniqueViolation(error)) {
-              throw new ConcurrencyError(event.originatorId, event.originatorVersion, {
-                cause: error,
-              });
-            }
-            throw error;
-          }
-        }
+    const notificationIds: number[] = [];
+    for (const batch of chunk(events, 100)) {
+      const values = sql.join(
+        batch.map(
+          (event) =>
+            sql`(${event.originatorId}, ${event.originatorVersion}, ${event.topic}, ${event.state})`,
+        ),
+        sql`, `,
+      );
+      const result = await sql<{ notification_id: number }>`
+        INSERT INTO ${sql.id(this.tables.events)}
+          (originator_id, originator_version, topic, state)
+        VALUES ${values}
+        RETURNING notification_id
+      `.execute(trx);
+      const batchIds = result.rows
+        .map((row) => Number(row.notification_id))
+        .sort((left, right) => left - right);
+      if (batchIds.length !== batch.length) {
+        throw new IllegalStateError(`Inserted ${batchIds.length} rows for ${batch.length} events`);
+      }
+      notificationIds.push(...batchIds);
+    }
+    return notificationIds;
+  }
 
-        if (options?.commitId !== undefined) {
-          await writeCommit(trx, this.tables.commits, options.commitId, notificationIds);
-        }
+  private async insertOneByOne(
+    trx: Kysely<any>,
+    events: readonly StoredEvent[],
+  ): Promise<number[]> {
+    const notificationIds: number[] = [];
+    for (const event of events) {
+      const result = await sql<{ notification_id: number }>`
+        INSERT INTO ${sql.id(this.tables.events)}
+          (originator_id, originator_version, topic, state)
+        VALUES (
+          ${event.originatorId},
+          ${event.originatorVersion},
+          ${event.topic},
+          ${event.state}
+        )
+        RETURNING notification_id
+      `.execute(trx);
+      notificationIds.push(Number(result.rows[0]!.notification_id));
+    }
+    return notificationIds;
+  }
 
-        return {
-          notificationIds,
-          tracking: options?.tracking ? "recorded" : "not-applicable",
-        };
-      }),
-    );
+  private async findConflict(events: readonly StoredEvent[]): Promise<StoredEvent> {
+    const seen = new Set<string>();
+    for (const event of events) {
+      const key = `${event.originatorId}:${event.originatorVersion}`;
+      if (seen.has(key)) {
+        return event;
+      }
+      seen.add(key);
+    }
+
+    for (const event of events) {
+      const result = await sql<{ version: number | null }>`
+        SELECT MAX(originator_version) AS version
+        FROM ${sql.id(this.tables.events)}
+        WHERE originator_id = ${event.originatorId}
+      `.execute(this.db);
+      const version = result.rows[0]?.version;
+      if (version !== null && version !== undefined && Number(version) >= event.originatorVersion) {
+        return event;
+      }
+    }
+
+    return events[0]!;
   }
 
   async read(streamId: string, options: ReadOptions = {}): Promise<StoredEvent[]> {

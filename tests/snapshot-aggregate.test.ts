@@ -30,8 +30,6 @@ class Account extends SnapshotAggregate<AccountState> {
   deposit(payload: { amount: number }): void {
     this.state.balance += payload.amount;
   }
-
-
 }
 
 /** An aggregate that forgot the state anchor, to prove the error is actionable. */
@@ -43,7 +41,6 @@ class Forgetful extends SnapshotAggregate<AccountState> {
   open(payload: { owner: string }): void {
     this.state.owner = payload.owner;
   }
-
 }
 
 describe("SnapshotAggregate", () => {

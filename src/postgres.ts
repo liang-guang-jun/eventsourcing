@@ -1,6 +1,6 @@
 import { Pool, type PoolConfig } from "pg";
 import { Kysely, PostgresDialect, sql } from "kysely";
-import { ConcurrencyError, RunnerLockError } from "./domain/errors.js";
+import { ConcurrencyError, IllegalStateError, RunnerLockError } from "./domain/errors.js";
 import type {
   AppendOptions,
   Notification,
@@ -16,6 +16,7 @@ import { readCommit, writeCommit } from "./sql/commit-ledger.js";
 import {
   assertIdentifier,
   assertTablePrefix,
+  chunk,
   isPostgresUniqueViolation,
   quoteIdentifier,
   rowToStoredEvent,
@@ -141,71 +142,155 @@ export class PostgresPersistence implements Persistence {
     events: readonly StoredEvent[],
     options?: AppendOptions,
   ): Promise<{ notificationIds: number[]; tracking: TrackingResult }> {
-    return this.db.transaction().execute(async (trx) => {
-      if (this.advisoryLock) {
-        if (this.lockTimeoutMs > 0) {
-          await sql`
-            SELECT set_config('lock_timeout', ${`${Math.floor(this.lockTimeoutMs)}ms`}, true)
-          `.execute(trx);
-        }
-        const lockKey = `eventsourcing:${this.schema ?? "public"}.${this.tables.events}`;
-        await sql`
-          SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))
-        `.execute(trx);
-      }
-
-      // A retried commit returns the first attempt's rows instead of appending again.
-      if (options?.commitId !== undefined) {
-        const replay = await readCommit(trx, this.tables.commits, options.commitId);
-        if (replay !== undefined) {
-          return {
-            notificationIds: replay,
-            tracking: options.tracking ? "recorded" : "not-applicable",
-          };
-        }
-      }
-
-      if (options?.tracking) {
-        const advanced = await this.recordTrackingIn(trx, options.tracking);
-        if (!advanced) {
-          return { notificationIds: [], tracking: "already-processed" };
-        }
-      }
-
-      const notificationIds: number[] = [];
-      for (const event of events) {
-        try {
-          const result = await sql<{ notification_id: string | number }>`
-            INSERT INTO ${this.tableId(this.tables.events)}
-              (originator_id, originator_version, topic, state)
-            VALUES (
-              ${event.originatorId},
-              ${event.originatorVersion},
-              ${event.topic},
-              ${event.state}
-            )
-            RETURNING notification_id
-          `.execute(trx);
-          notificationIds.push(Number(result.rows[0]!.notification_id));
-        } catch (error) {
-          if (isPostgresUniqueViolation(error)) {
-            throw new ConcurrencyError(event.originatorId, event.originatorVersion, {
-              cause: error,
-            });
+    try {
+      return await this.db.transaction().execute(async (trx) => {
+        if (this.advisoryLock) {
+          if (this.lockTimeoutMs > 0) {
+            await sql`
+              SELECT set_config('lock_timeout', ${`${Math.floor(this.lockTimeoutMs)}ms`}, true)
+            `.execute(trx);
           }
-          throw error;
+          const lockKey = `eventsourcing:${this.schema ?? "public"}.${this.tables.events}`;
+          await sql`
+            SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))
+          `.execute(trx);
         }
-      }
 
-      if (options?.commitId !== undefined) {
-        await writeCommit(trx, this.tables.commits, options.commitId, notificationIds);
-      }
+        // A retried commit returns the first attempt's rows instead of appending again.
+        if (options?.commitId !== undefined) {
+          const replay = await readCommit(trx, this.tables.commits, options.commitId);
+          if (replay !== undefined) {
+            return {
+              notificationIds: replay,
+              tracking: options.tracking ? "recorded" : "not-applicable",
+            };
+          }
+        }
 
-      return {
-        notificationIds,
-        tracking: options?.tracking ? "recorded" : "not-applicable",
-      };
-    });
+        if (options?.tracking) {
+          const advanced = await this.recordTrackingIn(trx, options.tracking);
+          if (!advanced) {
+            return { notificationIds: [], tracking: "already-processed" };
+          }
+        }
+
+        const notificationIds = await this.insertEvents(trx, events);
+
+        if (options?.commitId !== undefined) {
+          await writeCommit(trx, this.tables.commits, options.commitId, notificationIds);
+        }
+
+        return {
+          notificationIds,
+          tracking: options?.tracking ? "recorded" : "not-applicable",
+        };
+      });
+    } catch (error) {
+      if (isPostgresUniqueViolation(error)) {
+        // A concurrent retry may have written the same commit first: return its rows.
+        if (options?.commitId !== undefined) {
+          const replay = await readCommit(this.db, this.tables.commits, options.commitId);
+          if (replay !== undefined) {
+            return {
+              notificationIds: replay,
+              tracking: options.tracking ? "recorded" : "not-applicable",
+            };
+          }
+        }
+        const conflict = events.length === 1 ? events[0]! : await this.findConflict(events);
+        throw new ConcurrencyError(conflict.originatorId, conflict.originatorVersion, {
+          cause: error,
+        });
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Inserts one statement per chunk when ordering is guaranteed (the advisory lock is held).
+   * Sorting the returned ids restores input order: the sequence is allocated row by row inside
+   * the statement, so the ids are ascending in the same order.
+   */
+  private async insertEvents(trx: Kysely<any>, events: readonly StoredEvent[]): Promise<number[]> {
+    if (events.length === 0) {
+      return [];
+    }
+    if (!this.advisoryLock || events.length === 1) {
+      return this.insertOneByOne(trx, events);
+    }
+
+    const notificationIds: number[] = [];
+    for (const batch of chunk(events, 500)) {
+      const values = sql.join(
+        batch.map(
+          (event) =>
+            sql`(${event.originatorId}, ${event.originatorVersion}, ${event.topic}, ${event.state})`,
+        ),
+        sql`, `,
+      );
+      const result = await sql<{ notification_id: string | number }>`
+        INSERT INTO ${this.tableId(this.tables.events)}
+          (originator_id, originator_version, topic, state)
+        VALUES ${values}
+        RETURNING notification_id
+      `.execute(trx);
+      const batchIds = result.rows
+        .map((row) => Number(row.notification_id))
+        .sort((left, right) => left - right);
+      if (batchIds.length !== batch.length) {
+        throw new IllegalStateError(`Inserted ${batchIds.length} rows for ${batch.length} events`);
+      }
+      notificationIds.push(...batchIds);
+    }
+    return notificationIds;
+  }
+
+  private async insertOneByOne(
+    trx: Kysely<any>,
+    events: readonly StoredEvent[],
+  ): Promise<number[]> {
+    const notificationIds: number[] = [];
+    for (const event of events) {
+      const result = await sql<{ notification_id: string | number }>`
+        INSERT INTO ${this.tableId(this.tables.events)}
+          (originator_id, originator_version, topic, state)
+        VALUES (
+          ${event.originatorId},
+          ${event.originatorVersion},
+          ${event.topic},
+          ${event.state}
+        )
+        RETURNING notification_id
+      `.execute(trx);
+      notificationIds.push(Number(result.rows[0]!.notification_id));
+    }
+    return notificationIds;
+  }
+
+  /** Finds the event that made a batch fail, after the failed transaction rolled back. */
+  private async findConflict(events: readonly StoredEvent[]): Promise<StoredEvent> {
+    const seen = new Set<string>();
+    for (const event of events) {
+      const key = `${event.originatorId}:${event.originatorVersion}`;
+      if (seen.has(key)) {
+        return event;
+      }
+      seen.add(key);
+    }
+
+    for (const event of events) {
+      const result = await sql<{ version: string | number | null }>`
+        SELECT MAX(originator_version) AS version
+        FROM ${this.tableId(this.tables.events)}
+        WHERE originator_id = ${event.originatorId}
+      `.execute(this.db);
+      const version = result.rows[0]?.version;
+      if (version !== null && version !== undefined && Number(version) >= event.originatorVersion) {
+        return event;
+      }
+    }
+
+    return events[0]!;
   }
 
   async read(streamId: string, options: ReadOptions = {}): Promise<StoredEvent[]> {

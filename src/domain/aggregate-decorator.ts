@@ -95,7 +95,7 @@ function applyAggregateDecorator(
   options: AggregateOptions,
 ): AggregateConstructor<any, any> {
   if (typeof options?.topic !== "string" || options.topic.length === 0) {
-    throw new TypeError('@aggregate({ topic }) requires a non-empty stable topic');
+    throw new TypeError("@aggregate({ topic }) requires a non-empty stable topic");
   }
 
   const existing = getAggregateMetadata(ctor);
@@ -152,6 +152,8 @@ function applyAggregateDecorator(
  * This is the only way to make an aggregate persistable: `topic` and `created` are explicit,
  * and each command must use `@event(EventType)`.
  */
-export function aggregate(options: AggregateOptions): (ctor: AggregateConstructor<any, any>) => any {
+export function aggregate(
+  options: AggregateOptions,
+): (ctor: AggregateConstructor<any, any>) => any {
   return (ctor: AggregateConstructor<any, any>) => applyAggregateDecorator(ctor, options);
 }

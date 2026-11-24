@@ -17,6 +17,12 @@ export function assertTablePrefix(prefix: string): string {
   return prefix;
 }
 
+export function* chunk<T>(items: readonly T[], size: number): Generator<readonly T[]> {
+  for (let index = 0; index < items.length; index += size) {
+    yield items.slice(index, index + size);
+  }
+}
+
 export function quoteIdentifier(value: string): string {
   return `"${value.replaceAll('"', '""')}"`;
 }

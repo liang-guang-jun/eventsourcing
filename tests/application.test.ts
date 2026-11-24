@@ -3,6 +3,8 @@ import { Application } from "../src/application/application.js";
 import { NotificationLog } from "../src/application/notification-log.js";
 import type { ProcessingContext } from "../src/application/processing.js";
 import { Aggregate } from "../src/domain/aggregate.js";
+import { AggregateState } from "../src/domain/aggregate-state.js";
+import { SnapshotAggregate } from "../src/domain/snapshot-aggregate.js";
 import { AggregateNotFoundError, ConcurrencyError } from "../src/domain/errors.js";
 import { on } from "../src/domain/handlers.js";
 import { TopicRegistry } from "../src/domain/topic-registry.js";
@@ -17,15 +19,22 @@ const MoneyWithdrawn = defineEvent<{ amount: number }>("bank.MoneyWithdrawn");
 const AuditLogCreated = defineEvent<Record<string, never>>("audit.LogCreated");
 const AuditRecorded = defineEvent<{ accountId: string; amount: number }>("audit.Recorded");
 
-class Account extends Aggregate {
-  static readonly topic = "bank.Account";
-  static readonly snapshotEvery = 2;
-
+class AccountState extends AggregateState {
   owner = "";
   balance = 0;
+}
 
-  constructor(id: string) {
-    super(id);
+class Account extends SnapshotAggregate<AccountState> {
+  static readonly topic = "bank.Account";
+  static readonly stateClass = AccountState;
+  static readonly snapshotEvery = 2;
+
+  get owner(): string {
+    return this.state.owner;
+  }
+
+  get balance(): number {
+    return this.state.balance;
   }
 
   static open<T extends Account>(this: new (id: string) => T, id: string, owner: string): T {
@@ -42,38 +51,19 @@ class Account extends Aggregate {
     this.trigger(MoneyWithdrawn, { amount });
   }
 
-  toSnapshot(): unknown {
-    return { owner: this.owner, balance: this.balance };
-  }
-
-  static fromSnapshot<T extends Account>(
-    this: new (id: string) => T,
-    id: string,
-    version: number,
-    state: unknown,
-    timestamp: Date,
-  ): T {
-    const snapshot = state as { owner: string; balance: number };
-    const account = new this(id);
-    account.owner = snapshot.owner;
-    account.balance = snapshot.balance;
-    account.hydrateMeta(version, timestamp);
-    return account;
-  }
-
   @on(AccountOpened)
   private whenOpened(event: DomainEvent<{ owner: string }>): void {
-    this.owner = event.data.owner;
+    this.state.owner = event.data.owner;
   }
 
   @on(MoneyDeposited)
   private whenDeposited(event: DomainEvent<{ amount: number }>): void {
-    this.balance += event.data.amount;
+    this.state.balance += event.data.amount;
   }
 
   @on(MoneyWithdrawn)
   private whenWithdrawn(event: DomainEvent<{ amount: number }>): void {
-    this.balance -= event.data.amount;
+    this.state.balance -= event.data.amount;
   }
 }
 

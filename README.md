@@ -27,6 +27,26 @@ The declarative layer is implemented with one canonical style: `@aggregate({ top
 id, `initialVersion`, `createId`, branded string ids, and `SnapshotAggregate` with a static
 `stateClass`.
 
+## One way to declare things
+
+The public surface is intentionally narrow. Use these forms and avoid introducing parallel
+ones in your own code:
+
+| Concern             | The only supported form                                             |
+| ------------------- | ------------------------------------------------------------------- |
+| Event type          | `defineEvent<T>(topic, { schema?, upcast?, schemaVersion? })`       |
+| Aggregate           | `@aggregate({ topic, created, initialVersion?, createId? })`        |
+| Command / projector | `@event(EventType)` with a single object payload                    |
+| Snapshot            | `SnapshotAggregate<TState>` + `static readonly stateClass`          |
+| Snapshot evolution  | `static readonly snapshotSchemaVersion` + `static upcastSnapshot()` |
+| Policy / read model | `@on(EventType)` on `ProcessApplication` or `Projection`            |
+| System              | `System({ pipes, projections })` + `runner.getProjection()`         |
+| Typed persistence   | `createPersistence<TSchema>(...)` + `Persistence<TSchema>`          |
+
+Removed in favour of the forms above: `defineCreatedEvent`, `AggregateCreated`, generated
+topics (`@event("Name")`, bare `@event`), positional `fields`, `@aggregate({ state })`, and
+`TopicRegistry.upcast(...)`. Topics are always explicit strings.
+
 ## Install
 
 ```bash
@@ -137,7 +157,7 @@ tracking:         (application_name, notification_id) written with output events
 - `@on(EventType)` is for consumers outside aggregates (`ProcessApplication` / `Projection`).
   Aggregates use `@event` instead.
 - Extend `SnapshotAggregate<TState>` and set `static readonly stateClass` + `static readonly
-  snapshotEvery` to enable snapshots. There is no second snapshot hook to implement.
+snapshotEvery` to enable snapshots. There is no second snapshot hook to implement.
 
 ### Declarative aggregates (`@aggregate` / `@event`)
 
@@ -214,6 +234,23 @@ class Account extends SnapshotAggregate<AccountState> {
 - `assertValid()` runs after every applied event, including replay and snapshot restore.
 - Snapshots are written after the events commit; a snapshot failure is reported through
   `onError` and never turns a committed save into a failure.
+- Evolve snapshot payloads with `static readonly snapshotSchemaVersion` and
+  `static upcastSnapshot(data, fromVersion)`. The upcaster must migrate the whole chain to the
+  current version; a missing upcaster surfaces as `UpcastError`, and a snapshot newer than the
+  code as `ConfigurationError`.
+
+```ts
+@aggregate({ topic: "bank.Account", created: "open" })
+class Account extends SnapshotAggregate<AccountState> {
+  static readonly stateClass = AccountState;
+  static readonly snapshotSchemaVersion = 2;
+
+  static upcastSnapshot(data: unknown): unknown {
+    const old = data as { owner: string; balance: number };
+    return { owner: old.owner, balanceCents: old.balance };
+  }
+}
+```
 
 ### Applications
 
@@ -517,7 +554,7 @@ SQLite (libsql), and PostgreSQL (PGlite) adapters.
 - No aggregate instance cache in v1. A generic JavaScript deep copy loses class
   prototypes and `#private` fields.
 - Compression and encryption have interfaces but no built-in implementations.
-- P1/P2 parity items are still missing: snapshot upcasting, aggregate cache, `EventSourcedLog`, `EventSourcedProjection`,
+- P1/P2 parity items are still missing: aggregate cache, `EventSourcedLog`, `EventSourcedProjection`,
   `ApplicationSubscription` / PostgreSQL `LISTEN/NOTIFY`,
   `TrackingRecorder.wait`, multi-threaded/multi-process runners, built-in
   compression/encryption, the HTTP notification-log interface, and DCB.

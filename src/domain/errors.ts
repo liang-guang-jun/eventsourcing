@@ -45,11 +45,13 @@ export class AggregateNotFoundError extends EventSourcingError {
 }
 
 export class AggregateTopicError extends EventSourcingError {
-  constructor(streamId: string) {
+  constructor(streamId: string, expectedTopic?: string, actualTopic?: string) {
     super(
-      `Cannot resolve the aggregate type for stream "${streamId}". ` +
-        `Decorate the aggregate with @aggregate(), pass it in ApplicationOptions.aggregates, ` +
-        `or load it with repository.get(AggregateClass, id).`,
+      expectedTopic !== undefined && actualTopic !== undefined
+        ? `Stream "${streamId}" belongs to aggregate topic "${actualTopic}", not "${expectedTopic}"`
+        : `Cannot resolve the aggregate type for stream "${streamId}". ` +
+            `Decorate the aggregate with @aggregate(), pass it in ApplicationOptions.aggregates, ` +
+            `or load it with repository.get(AggregateClass, id).`,
     );
   }
 }
@@ -78,9 +80,7 @@ export class EventValidationError extends EventSourcingError {
   readonly topic: string;
 
   constructor(topic: string, phase: "write" | "read") {
-    super(
-      `Event "${topic}" failed schema validation on ${phase === "write" ? "write" : "read"}`,
-    );
+    super(`Event "${topic}" failed schema validation on ${phase === "write" ? "write" : "read"}`);
     this.topic = topic;
   }
 }

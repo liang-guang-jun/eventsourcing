@@ -87,9 +87,7 @@ describe("Mapper", () => {
       ],
     });
     const mapper = new Mapper({ registry: new TopicRegistry([UpcastOpened]) });
-    const decoded = await mapper.toDomainEvent(
-      stored("test.upcast.Opened", 1, { balance: 42 }, 1),
-    );
+    const decoded = await mapper.toDomainEvent(stored("test.upcast.Opened", 1, { balance: 42 }, 1));
 
     expect(decoded.data).toEqual({
       balance: 42,

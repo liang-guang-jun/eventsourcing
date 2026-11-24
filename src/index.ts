@@ -8,7 +8,11 @@ export {
   SnapshotAggregate,
   type SnapshotAggregateConstructor,
 } from "./domain/snapshot-aggregate.js";
-export { aggregate, prepareAggregate, type AggregateOptions } from "./domain/aggregate-decorator.js";
+export {
+  aggregate,
+  prepareAggregate,
+  type AggregateOptions,
+} from "./domain/aggregate-decorator.js";
 export { event } from "./domain/event-command.js";
 export {
   AGGREGATE_METADATA,

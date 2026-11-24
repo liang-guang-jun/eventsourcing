@@ -28,8 +28,6 @@ class Account extends Aggregate {
   deposit(payload: { amount: number }): void {
     this.balance += payload.amount;
   }
-
-
 }
 
 /** A second aggregate that reuses the *same* topic, simulating two bounded contexts. */
@@ -41,7 +39,6 @@ class ShadowAccount extends Aggregate {
   open(payload: { owner: string }): void {
     this.owner = payload.owner;
   }
-
 }
 
 describe("Persistence typed by the read-model schema", () => {

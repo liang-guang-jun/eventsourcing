@@ -26,7 +26,18 @@ type AnyMethodDecoratorContext = {
  * `experimentalDecorators` transform.
  */
 export function on<TData>(type: EventType<TData>) {
-  return function (
+  // Standard decorators: bind the handler's first parameter to the event payload at compile
+  // time. Legacy decorators cannot see parameter types, so the second overload stays loose.
+  function decorator<This, Args extends [DomainEvent<TData>, ...unknown[]], Return>(
+    value: (this: This, ...args: Args) => Return,
+    context: ClassMethodDecoratorContext<This, (this: This, ...args: Args) => Return>,
+  ): void;
+  function decorator(
+    target: unknown,
+    keyOrContext: string | symbol | AnyMethodDecoratorContext,
+    descriptor?: PropertyDescriptor,
+  ): any;
+  function decorator(
     target: unknown,
     keyOrContext: string | symbol | AnyMethodDecoratorContext,
     descriptor?: PropertyDescriptor,
@@ -45,7 +56,8 @@ export function on<TData>(type: EventType<TData>) {
       configurable: true,
     });
     return isStandard ? method : undefined;
-  };
+  }
+  return decorator;
 }
 
 const handlerCache = new WeakMap<object, Map<string, HandlerEntry>>();

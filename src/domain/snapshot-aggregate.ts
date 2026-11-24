@@ -46,6 +46,13 @@ import { ConfigurationError } from "./errors.js";
  * The state class is declared once, as `static readonly stateClass`. Generic parameters are
  * erased at runtime, so this static property is the anchor the framework uses to construct it.
  */
+export const SNAPSHOT_AGGREGATE = Symbol.for("eventsourcing.snapshot.aggregate");
+
+/** True for `SnapshotAggregate` and its subclasses, across package copies. */
+export function isSnapshotAggregate(ctor: object): boolean {
+  return (ctor as Record<symbol, unknown>)[SNAPSHOT_AGGREGATE] === true;
+}
+
 export abstract class SnapshotAggregate<
   TState extends AggregateState = AggregateState,
 > extends Aggregate {
@@ -147,3 +154,7 @@ export type SnapshotAggregateConstructor<
 > = AggregateConstructor<T> & {
   readonly snapshotEvery: number;
 };
+
+// Static properties are inherited through the constructor's prototype chain, so every
+// SnapshotAggregate subclass is recognised without a per-class opt-in.
+Object.defineProperty(SnapshotAggregate, SNAPSHOT_AGGREGATE, { value: true });

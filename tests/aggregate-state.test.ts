@@ -69,9 +69,6 @@ class Account extends SnapshotAggregate<AccountState> {
     this.state.balanceCents -= payload.amountCents;
   }
 
-
-
-
   /** Cross-event rule, declared on the aggregate (it owns the invariants). */
   protected override assertValid(): void {
     if (this.state.balanceCents < 0) {

@@ -99,5 +99,23 @@ export function event<TData>(type: EventType<TData>) {
   if (!isEventType(type)) {
     throw new TypeError("@event() requires an EventType returned by defineEvent()");
   }
-  return applyEventDecorator(type);
+  // Standard decorators: the command takes the event payload (or no argument) and returns
+  // void. Legacy decorators cannot see parameter types, so the overload stays loose.
+  function decorator<This, Args extends [] | [TData], Return extends void>(
+    value: (this: This, ...args: Args) => Return,
+    context: ClassMethodDecoratorContext<This, (this: This, ...args: Args) => Return>,
+  ): void;
+  function decorator(
+    target: unknown,
+    keyOrContext: string | symbol | object,
+    descriptor?: PropertyDescriptor,
+  ): any;
+  function decorator(
+    target: unknown,
+    keyOrContext: string | symbol | object,
+    descriptor?: PropertyDescriptor,
+  ): any {
+    return applyEventDecorator(type)(target, keyOrContext as any, descriptor);
+  }
+  return decorator;
 }

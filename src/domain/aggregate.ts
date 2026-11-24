@@ -12,6 +12,14 @@ export interface AggregateConstructor<
   readonly topic?: string;
   readonly initialVersion?: number;
   readonly snapshotEvery?: number;
+  /** Schema version of the stored snapshot payload. Defaults to 1. */
+  readonly snapshotSchemaVersion?: number;
+  /**
+   * Migrates a snapshot payload from `fromVersion` to `snapshotSchemaVersion`.
+   *
+   * One call upgrades the whole chain, mirroring `EventType.upgrade`.
+   */
+  upcastSnapshot?(data: unknown, fromVersion: number): unknown;
   createId?(data: unknown): TId;
   // `NoInfer` keeps the return type out of inference for `static create()`: without it, a
   // base class that declares `fromSnapshot` would drag `create()`'s result type down to the

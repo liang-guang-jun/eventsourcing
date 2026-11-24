@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   Aggregate,
+  AggregateTopicError,
   Application,
   aggregate,
   defineEvent,
@@ -234,5 +235,13 @@ describe("Declarative aggregates", () => {
 
   it("throws when a created method is missing", () => {
     expect(() => NoCreated.create({})).toThrow(/no created method/);
+  });
+
+  it("rejects loading a stream through the wrong aggregate type", async () => {
+    const app = createApp(new MemoryPersistence(), [Account, Dog]);
+    const account = Account.create({ owner: "Alice", balance: 1 });
+    await app.save(account);
+
+    await expect(app.repository.get(Dog, account.id)).rejects.toBeInstanceOf(AggregateTopicError);
   });
 });

@@ -127,7 +127,15 @@ describe("System with instances", () => {
       topics: topics(),
     });
 
-    expect(() => new System({ pipes: [[first, second], [second, first]] })).toThrow(/acyclic/i);
+    expect(
+      () =>
+        new System({
+          pipes: [
+            [first, second],
+            [second, first],
+          ],
+        }),
+    ).toThrow(/acyclic/i);
   });
 
   it("rejects the same application declared as both class and instance", () => {
@@ -148,9 +156,7 @@ describe("System with instances", () => {
     const projection = new Recorder();
     const system = new System({
       pipes: [[source]],
-      projections: [
-        { projection, source, startFrom: "beginning", pollIntervalMs: 5 },
-      ],
+      projections: [{ projection, source, startFrom: "beginning", pollIntervalMs: 5 }],
     });
     const runner = new SingleThreadedRunner(system, { pollIntervalMs: 5 });
     await runner.start();

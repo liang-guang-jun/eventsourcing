@@ -167,6 +167,20 @@ export function runPersistenceContract(name: string, options: PersistenceContrac
       await expect(persistence.append([event("a", 2)])).rejects.toBeInstanceOf(ConcurrencyError);
     });
 
+    it("reports the conflicting event in a multi-event batch and rolls the batch back", async () => {
+      await persistence.append([event("a", 1), event("a", 2)]);
+
+      const error = await persistence
+        .append([event("b", 1), event("a", 3), event("a", 2)])
+        .catch((caught: unknown) => caught);
+
+      expect(error).toBeInstanceOf(ConcurrencyError);
+      expect((error as ConcurrencyError).streamId).toBe("a");
+      expect((error as ConcurrencyError).expectedVersion).toBe(2);
+      // The unrelated stream in the same batch must not have committed.
+      expect(await persistence.read("b")).toEqual([]);
+    });
+
     it("stores and reads snapshots", async () => {
       await persistence.appendSnapshots([
         event("a", 1, "snapshot"),

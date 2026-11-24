@@ -35,7 +35,6 @@ class Account extends SnapshotAggregate<GetterState> {
   open(payload: { owner: string }): void {
     this.state.owner = payload.owner;
   }
-
 }
 
 describe("prototype scanning never invokes getters", () => {

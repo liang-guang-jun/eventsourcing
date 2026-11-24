@@ -1,7 +1,14 @@
 import { prepareAggregate } from "../domain/aggregate-decorator.js";
 import { resolveAggregate as resolveRegisteredAggregate } from "../domain/aggregate-registry.js";
 import type { Aggregate, AggregateConstructor } from "../domain/aggregate.js";
-import { AggregateNotFoundError, AggregateTopicError } from "../domain/errors.js";
+import {
+  AggregateNotFoundError,
+  AggregateTopicError,
+  ConfigurationError,
+  UpcastError,
+} from "../domain/errors.js";
+import { aggregateTopicOf } from "../domain/metadata.js";
+import { isSnapshotAggregate } from "../domain/snapshot-aggregate.js";
 import type { DomainEvent } from "../domain/types.js";
 import { EventStore } from "../persistence/event-store.js";
 import type { Mapper } from "../persistence/mapper.js";
@@ -79,27 +86,44 @@ export class Repository {
   ): Promise<T> {
     prepareAggregate(ctor);
     const targetVersion = options.version;
+    const expectedTopic = aggregateTopicOf(ctor);
 
-    const snapshots = ctor.fromSnapshot
-      ? await this.options.persistence.readSnapshots(
-          streamId,
-          targetVersion === undefined
-            ? { desc: true, limit: 1 }
-            : { lte: targetVersion, desc: true, limit: 1 },
-        )
-      : [];
+    const snapshots =
+      ctor.fromSnapshot && isSnapshotAggregate(ctor)
+        ? await this.options.persistence.readSnapshots(
+            streamId,
+            targetVersion === undefined
+              ? { desc: true, limit: 1 }
+              : { lte: targetVersion, desc: true, limit: 1 },
+          )
+        : [];
 
     let aggregate: T | undefined;
     let gt: number | undefined;
 
     if (snapshots[0]) {
+      if (snapshots[0].topic !== expectedTopic) {
+        throw new AggregateTopicError(streamId, expectedTopic, snapshots[0].topic);
+      }
       const snapshot = await this.options.mapper.fromStoredSnapshot(snapshots[0]);
-      aggregate = ctor.fromSnapshot!(
-        streamId as any,
-        snapshot.version,
-        snapshot.state,
-        snapshot.timestamp,
-      );
+      const targetSnapshotVersion = ctor.snapshotSchemaVersion ?? 1;
+      let state = snapshot.state;
+      if (snapshot.schemaVersion < targetSnapshotVersion) {
+        if (!ctor.upcastSnapshot) {
+          throw new UpcastError(
+            ctor.topic ?? streamId,
+            snapshot.schemaVersion,
+            snapshot.schemaVersion + 1,
+          );
+        }
+        state = ctor.upcastSnapshot(state, snapshot.schemaVersion);
+      } else if (snapshot.schemaVersion > targetSnapshotVersion) {
+        throw new ConfigurationError(
+          `Snapshot for "${streamId}" is at schema version ${snapshot.schemaVersion} but ` +
+            `aggregate "${ctor.name}" only understands ${targetSnapshotVersion}`,
+        );
+      }
+      aggregate = ctor.fromSnapshot!(streamId as any, snapshot.version, state, snapshot.timestamp);
       gt = snapshot.version;
     }
 
@@ -115,6 +139,10 @@ export class Repository {
     if (!aggregate) {
       if (events.length === 0) {
         throw new AggregateNotFoundError(streamId, targetVersion);
+      }
+      const streamTopic = events[0]!.meta.originatorTopic;
+      if (streamTopic !== undefined && streamTopic !== expectedTopic) {
+        throw new AggregateTopicError(streamId, expectedTopic, streamTopic);
       }
       const rehydrated = new ctor(streamId as any);
       for (const event of events) {
