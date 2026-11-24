@@ -75,8 +75,9 @@ class AccountState extends AggregateState {
   balanceCents = 0;
 }
 
-@aggregate({ topic: "ledger.Account", created: "open", state: AccountState })
+@aggregate({ topic: "ledger.Account", created: "open" })
 export class Account extends SnapshotAggregate<AccountState> {
+  static readonly stateClass = AccountState;
   static readonly snapshotEvery = 3;
 
   @event(AccountOpened)
@@ -92,19 +93,19 @@ export class Account extends SnapshotAggregate<AccountState> {
     this.state.balanceCents = payload.balanceCents;
   }
 
-  @event({ type: MoneyDeposited, fields: ["amountCents"] })
-  deposit(amountCents: number): void {
-    assertPositiveCents(amountCents);
-    this.state.balanceCents += amountCents;
+  @event(MoneyDeposited)
+  deposit(payload: { amountCents: number }): void {
+    assertPositiveCents(payload.amountCents);
+    this.state.balanceCents += payload.amountCents;
   }
 
-  @event({ type: MoneyWithdrawn, fields: ["amountCents"] })
-  withdraw(amountCents: number): void {
-    assertPositiveCents(amountCents);
-    if (amountCents > this.state.balanceCents) {
-      throw new InsufficientFundsError(this.state.balanceCents, amountCents);
+  @event(MoneyWithdrawn)
+  withdraw(payload: { amountCents: number }): void {
+    assertPositiveCents(payload.amountCents);
+    if (payload.amountCents > this.state.balanceCents) {
+      throw new InsufficientFundsError(this.state.balanceCents, payload.amountCents);
     }
-    this.state.balanceCents -= amountCents;
+    this.state.balanceCents -= payload.amountCents;
   }
 
   /** Cross-event rule: no event may ever leave the account in debt. */
@@ -124,7 +125,7 @@ export class AuditLog extends Aggregate {
     this.entries = [];
   }
 
-  @event({ type: AuditEntryRecorded, fields: ["entry"] })
+  @event(AuditEntryRecorded)
   record(entry: AuditEntry): void {
     // Everything this state needs is in the payload: nothing is read from a clock here, so a
     // replay rebuilds exactly the same entries.

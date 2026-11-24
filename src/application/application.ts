@@ -170,15 +170,25 @@ export class Application {
       }
     }
 
-    const events = aggregates.flatMap((aggregate) => aggregate.collectEvents());
+    // Peek, do not drain: if `record` fails, the caller still holds the pending events and can
+    // retry instead of silently saving nothing on the next call.
+    const events = aggregates.flatMap((aggregate) => aggregate.pendingEvents);
     if (events.length === 0) {
       return [];
     }
+
+    // Validate snapshot wiring *before* committing, so a configuration mistake cannot leave
+    // events durable while `save()` throws.
+    this.assertSnapshotConfiguration(aggregates);
 
     const previousMax = await this.previousMaxNotificationId();
     const result = await this.record(events, {
       ...(options.commitId !== undefined ? { commitId: options.commitId } : {}),
     });
+    // The events are committed now; only then is it safe to drop them from the aggregate.
+    for (const aggregate of aggregates) {
+      aggregate.clearPending();
+    }
     await this.takeSnapshots(aggregates);
     await this.publish(result.recordings, previousMax);
     return result.recordings;
@@ -201,14 +211,16 @@ export class Application {
     return this.events.put(events, options);
   }
 
-  async takeSnapshots(aggregates: readonly Aggregate<any>[]): Promise<void> {
+  /**
+   * Fails fast when an aggregate opts into snapshots without the required pieces.
+   *
+   * Called before the commit so a wiring mistake never leaves events durable while `save()`
+   * reports an error.
+   */
+  protected assertSnapshotConfiguration(aggregates: readonly Aggregate<any>[]): void {
     for (const aggregate of aggregates) {
       const ctor = aggregate.constructor as AggregateConstructor<any, any>;
-      const interval = ctor.snapshotEvery;
-      if (!interval || interval <= 0) {
-        continue;
-      }
-      if (aggregate.currentVersion % interval !== 0) {
+      if (!ctor.snapshotEvery || ctor.snapshotEvery <= 0) {
         continue;
       }
       if (!ctor.fromSnapshot) {
@@ -221,24 +233,51 @@ export class Application {
           `Aggregate "${ctor.name}" must define a static topic to take snapshots`,
         );
       }
-
-      const snapshotable = aggregate as unknown as {
-        toSnapshot?: () => unknown;
-      };
-      if (typeof snapshotable.toSnapshot !== "function") {
+      if (typeof (aggregate as { toSnapshot?: unknown }).toSnapshot !== "function") {
         throw new ConfigurationError(
-          `Aggregate "${ctor.name}" must implement toSnapshot() to take snapshots`,
+          `Aggregate "${ctor.name}" must extend SnapshotAggregate to take snapshots`,
         );
       }
+    }
+  }
 
-      const stored = await this.mapper.toStoredSnapshot({
-        originatorId: aggregate.id,
-        originatorVersion: aggregate.currentVersion,
-        topic: ctor.topic,
-        state: snapshotable.toSnapshot(),
-        ...(aggregate.modifiedAt !== undefined ? { timestamp: aggregate.modifiedAt } : {}),
-      });
-      await this.persistence.appendSnapshots([stored]);
+  /**
+   * Persists snapshots after the events committed.
+   *
+   * Snapshots are derived data: a failure here must not turn a successful save into an
+   * error, because the events are already durable.
+   */
+  async takeSnapshots(aggregates: readonly Aggregate<any>[]): Promise<void> {
+    for (const aggregate of aggregates) {
+      const ctor = aggregate.constructor as AggregateConstructor<any, any>;
+      const interval = ctor.snapshotEvery;
+      if (!interval || interval <= 0) {
+        continue;
+      }
+      if (aggregate.currentVersion % interval !== 0) {
+        continue;
+      }
+
+      const snapshotable = aggregate as unknown as {
+        toSnapshot: () => unknown;
+      };
+      const topic = ctor.topic;
+      if (topic === undefined) {
+        continue;
+      }
+
+      try {
+        const stored = await this.mapper.toStoredSnapshot({
+          originatorId: aggregate.id,
+          originatorVersion: aggregate.currentVersion,
+          topic,
+          state: snapshotable.toSnapshot(),
+          ...(aggregate.modifiedAt !== undefined ? { timestamp: aggregate.modifiedAt } : {}),
+        });
+        await this.persistence.appendSnapshots([stored]);
+      } catch (error) {
+        this.onError?.(error);
+      }
     }
   }
 

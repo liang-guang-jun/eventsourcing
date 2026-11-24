@@ -1,8 +1,16 @@
 import type { Application } from "../application/application.js";
 import { ConfigurationError, IllegalStateError } from "../domain/errors.js";
+import type { Projection } from "../projection/projection.js";
+import { ProjectionRunner } from "../projection/runner.js";
 import { delay } from "../util/delay.js";
 import type { Follower } from "./follower.js";
-import type { ApplicationConstructor, System, SystemEdge, SystemNode } from "./system.js";
+import type {
+  ApplicationConstructor,
+  System,
+  SystemEdge,
+  SystemNode,
+  SystemProjection,
+} from "./system.js";
 
 export interface RunnerOptions {
   /**
@@ -35,6 +43,7 @@ export class SingleThreadedRunner {
   private readonly apps = new Map<SystemNode, Application>();
   private readonly loops: Promise<void>[] = [];
   private readonly locks: Array<() => Promise<void>> = [];
+  private readonly projections = new Map<Projection, ProjectionRunner>();
   private started = false;
 
   constructor(
@@ -82,6 +91,10 @@ export class SingleThreadedRunner {
         }
       }
 
+      for (const spec of this.system.projections) {
+        this.projections.set(spec.projection, await this.startProjection(spec));
+      }
+
       for (const edge of this.system.edges) {
         this.loops.push(this.pollLoop(edge));
       }
@@ -95,6 +108,9 @@ export class SingleThreadedRunner {
     this.controller.abort();
     await Promise.allSettled(this.loops);
     this.loops.length = 0;
+
+    await Promise.allSettled([...this.projections.values()].map((runner) => runner.stop()));
+    this.projections.clear();
 
     for (const release of this.locks.reverse()) {
       try {
@@ -123,6 +139,38 @@ export class SingleThreadedRunner {
   get<T extends Application>(instance: Application): T;
   get<T extends Application>(node: SystemNode): T {
     return this.resolveApp(node) as T;
+  }
+
+  /** The live projection runner declared in the system. */
+  getProjection(projection: Projection): ProjectionRunner {
+    const runner = this.projections.get(projection);
+    if (!runner) {
+      throw new ConfigurationError(
+        `Projection "${projection.name}" is not part of this runner; declare it in SystemOptions.projections`,
+      );
+    }
+    return runner;
+  }
+
+  private async startProjection(spec: SystemProjection): Promise<ProjectionRunner> {
+    const source = this.resolveApp(spec.source);
+    const runner = new ProjectionRunner(spec.projection, {
+      source: {
+        notificationLog: source.notificationLog,
+        mapper: source.mapper,
+        persistence: source.persistence,
+      },
+      ...(spec.persistence !== undefined ? { persistence: spec.persistence } : {}),
+      ...(spec.startFrom !== undefined ? { startFrom: spec.startFrom } : {}),
+      ...(spec.pollIntervalMs !== undefined ? { pollIntervalMs: spec.pollIntervalMs } : {}),
+      ...(spec.batchSize !== undefined ? { batchSize: spec.batchSize } : {}),
+      ...(spec.topics !== undefined ? { topics: spec.topics } : {}),
+      ...(spec.onError !== undefined ? { onError: spec.onError } : {}),
+      ...(this.options.signal !== undefined ? { signal: this.options.signal } : {}),
+    });
+    // `start()` resolves after the tracking position is known and the loop is launched.
+    await runner.start();
+    return runner;
   }
 
   /** Internal lookup used by the polling loops, which iterate over `SystemNode` values. */

@@ -1,18 +1,8 @@
-import { getOrCreateEventType } from "./event-generation.js";
-import { EVENT_COMMAND, aggregateTopicOf, type EventCommandMetadata } from "./metadata.js";
+import { EVENT_COMMAND, EMIT_EVENT, type EventCommandMetadata } from "./metadata.js";
 import type { EventType } from "./types.js";
 
-export interface EventOptions {
-  readonly name?: string;
-  readonly topic?: string;
-  readonly fields?: readonly string[];
-  readonly created?: boolean;
-  readonly type?: EventType<any>;
-}
-
 type AggregateLike = {
-  readonly constructor: object;
-  triggerEvent<T>(type: EventType<T>, data: T): void;
+  [EMIT_EVENT]?<T>(type: EventType<T>, data: T): void;
 };
 
 function isEventType(value: unknown): value is EventType<any> {
@@ -27,38 +17,19 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function pascalCase(value: string): string {
-  const words = value
-    .replace(/[_\-.]+/g, " ")
-    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
-    .split(" ")
-    .filter(Boolean);
-
-  return words.map((word) => word[0]!.toUpperCase() + word.slice(1)).join("");
-}
-
-function buildPayload(meta: EventCommandMetadata, args: readonly unknown[]): unknown {
-  if (meta.fields) {
-    if (args.length !== meta.fields.length) {
-      throw new TypeError(
-        `@event("${meta.name}") expects ${meta.fields.length} arguments but received ${args.length}`,
-      );
-    }
-    return Object.fromEntries(meta.fields.map((field, index) => [field, args[index]]));
-  }
-
+function buildPayload(name: string, args: readonly unknown[]): unknown {
   if (args.length === 0) {
     return {};
   }
-
   if (args.length === 1 && isRecord(args[0])) {
     return args[0];
   }
-
-  throw new TypeError(`@event("${meta.name}") requires a single object payload or explicit fields`);
+  throw new TypeError(
+    `@event("${name}") commands take a single object payload; received ${args.length} argument(s)`,
+  );
 }
 
-function applyEventDecorator(options: EventOptions) {
+function applyEventDecorator(type: EventType<any>) {
   return function (
     target: unknown,
     keyOrContext: string | symbol | { readonly kind: string; readonly name: string | symbol },
@@ -85,29 +56,22 @@ function applyEventDecorator(options: EventOptions) {
       throw new TypeError("@event() can only be used on methods");
     }
 
-    if (!options.fields && original.length > 1) {
+    if (original.length > 1) {
       throw new TypeError(
-        `@event("${options.name ?? pascalCase(key)}") has multiple parameters; pass a single object payload or specify fields`,
+        `@event("${type.topic}") has multiple parameters; take a single object payload instead`,
       );
     }
 
-    const meta: EventCommandMetadata = {
-      name: options.name ?? pascalCase(key),
-      ...(options.topic !== undefined ? { topic: options.topic } : {}),
-      ...(options.fields !== undefined ? { fields: options.fields } : {}),
-      ...(options.created !== undefined ? { created: options.created } : {}),
-      ...(options.type !== undefined ? { type: options.type } : {}),
-      projector: original,
-    };
+    const meta: EventCommandMetadata = { type, projector: original };
 
     const wrapper = function (this: AggregateLike, ...args: unknown[]): void {
-      const type =
-        meta.type ??
-        getOrCreateEventType(
-          meta.topic ?? `${aggregateTopicOf(this.constructor)}.${meta.name}`,
-          meta.created === true,
+      const emit = this[EMIT_EVENT];
+      if (typeof emit !== "function") {
+        throw new TypeError(
+          "@event() can only be used on aggregates; the method must be declared on an Aggregate subclass",
         );
-      this.triggerEvent(type, buildPayload(meta, args));
+      }
+      emit.call(this, type, buildPayload(type.topic, args));
     };
 
     Object.defineProperty(wrapper, EVENT_COMMAND, {
@@ -124,40 +88,16 @@ function applyEventDecorator(options: EventOptions) {
   };
 }
 
-export function event(...args: any[]): any {
-  const [first, second, third] = args;
-
-  const isBareStandard =
-    typeof first === "function" &&
-    typeof second === "object" &&
-    second !== null &&
-    "kind" in second;
-  const isBareLegacy =
-    typeof first === "object" &&
-    first !== null &&
-    !("kind" in first) &&
-    (typeof second === "string" || typeof second === "symbol") &&
-    third !== undefined;
-
-  if (isBareStandard || isBareLegacy) {
-    return applyEventDecorator({})(first, second, third);
+/**
+ * Marks a command method as the projector for an event type.
+ *
+ * The method body is the projector: it is called with a single object payload when the command
+ * runs and again when the stream is replayed. Always pass the explicit type returned by
+ * `defineEvent`, so the persisted topic stays stable.
+ */
+export function event<TData>(type: EventType<TData>) {
+  if (!isEventType(type)) {
+    throw new TypeError("@event() requires an EventType returned by defineEvent()");
   }
-
-  if (isEventType(first)) {
-    return applyEventDecorator({ type: first });
-  }
-
-  if (typeof first === "string") {
-    return applyEventDecorator({ name: first });
-  }
-
-  if (first !== null && typeof first === "object") {
-    return applyEventDecorator(first as EventOptions);
-  }
-
-  if (first === undefined) {
-    return applyEventDecorator({});
-  }
-
-  throw new TypeError("Invalid @event usage");
+  return applyEventDecorator(type);
 }

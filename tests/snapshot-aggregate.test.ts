@@ -4,9 +4,8 @@ import { aggregate } from "../src/domain/aggregate-decorator.js";
 import { AggregateState } from "../src/domain/aggregate-state.js";
 import { ConfigurationError } from "../src/domain/errors.js";
 import { event } from "../src/domain/event-command.js";
-import { on } from "../src/domain/handlers.js";
 import { SnapshotAggregate } from "../src/domain/snapshot-aggregate.js";
-import { defineEvent, type DomainEvent } from "../src/domain/types.js";
+import { defineEvent } from "../src/domain/types.js";
 import { MemoryPersistence } from "../src/persistence/memory.js";
 
 const Opened = defineEvent<{ owner: string }>("snap.AccountOpened");
@@ -17,8 +16,9 @@ class AccountState extends AggregateState {
   balance = 0;
 }
 
-@aggregate({ topic: "snap.Account", created: "open", state: AccountState })
+@aggregate({ topic: "snap.Account", created: "open" })
 class Account extends SnapshotAggregate<AccountState> {
+  static readonly stateClass = AccountState;
   static readonly snapshotEvery = 2;
 
   @event(Opened)
@@ -31,15 +31,7 @@ class Account extends SnapshotAggregate<AccountState> {
     this.state.balance += payload.amount;
   }
 
-  @on(Opened)
-  private whenOpened(event: DomainEvent<{ owner: string }>): void {
-    this.state.owner = event.data.owner;
-  }
 
-  @on(Deposited)
-  private whenDeposited(event: DomainEvent<{ amount: number }>): void {
-    this.state.balance += event.data.amount;
-  }
 }
 
 /** An aggregate that forgot the state anchor, to prove the error is actionable. */
@@ -52,10 +44,6 @@ class Forgetful extends SnapshotAggregate<AccountState> {
     this.state.owner = payload.owner;
   }
 
-  @on(Opened)
-  private whenOpened(event: DomainEvent<{ owner: string }>): void {
-    this.state.owner = event.data.owner;
-  }
 }
 
 describe("SnapshotAggregate", () => {
@@ -119,6 +107,6 @@ describe("SnapshotAggregate", () => {
   });
 
   it("explains the missing state anchor", () => {
-    expect(() => Forgetful.create({ owner: "Dave" })).toThrow(/state: AccountState/);
+    expect(() => Forgetful.create({ owner: "Dave" })).toThrow(/stateClass = AccountState/);
   });
 });

@@ -22,9 +22,10 @@ This is an early `0.1.0` implementation focused on correctness and a small
 surface area. The included Next.js example exercises the full stack. See
 [Limitations](#limitations) before using it in production.
 
-The P0 declarative layer is implemented: `@aggregate`, `@event`, generated event
-types, created-event methods, `originatorTopic`, repository resolution by id,
-`initialVersion`, `createId`, and branded string ids.
+The declarative layer is implemented with one canonical style: `@aggregate({ topic, created })`,
+`@event(EventType)`, explicit `defineEvent` topics, `originatorTopic`, repository resolution by
+id, `initialVersion`, `createId`, branded string ids, and `SnapshotAggregate` with a static
+`stateClass`.
 
 ## Install
 
@@ -43,55 +44,30 @@ lazily, so a SQLite-only app does not need `pg` installed (and vice versa).
 
 ```ts
 import {
+  Aggregate,
   Application,
-  SnapshotAggregate,
+  aggregate,
   createPersistence,
   defineEvent,
-  on,
-  type DomainEvent,
+  event,
 } from "eventsourcing";
 
 const Opened = defineEvent<{ owner: string }>("bank.AccountOpened");
 const Deposited = defineEvent<{ amountCents: number }>("bank.MoneyDeposited");
 
-class Account extends SnapshotAggregate<{ owner: string; balanceCents: number }> {
-  static readonly topic = "bank.Account";
-  static readonly snapshotEvery = 10;
-
+@aggregate({ topic: "bank.Account", created: "open" })
+class Account extends Aggregate {
   owner = "";
   balanceCents = 0;
 
-  constructor(id: string) {
-    super(id);
+  @event(Opened)
+  open(payload: { owner: string }): void {
+    this.owner = payload.owner;
   }
 
-  static open<T extends Account>(this: new (id: string) => T, id: string, owner: string): T {
-    const account = new this(id);
-    account.trigger(Opened, { owner });
-    return account;
-  }
-
-  deposit(amountCents: number): void {
-    this.trigger(Deposited, { amountCents });
-  }
-
-  @on(Opened)
-  private whenOpened(event: DomainEvent<{ owner: string }>) {
-    this.owner = event.data.owner;
-  }
-
-  @on(Deposited)
-  private whenDeposited(event: DomainEvent<{ amountCents: number }>) {
-    this.balanceCents += event.data.amountCents;
-  }
-
-  protected captureState() {
-    return { owner: this.owner, balanceCents: this.balanceCents };
-  }
-
-  protected restoreState(state: { owner: string; balanceCents: number }) {
-    this.owner = state.owner;
-    this.balanceCents = state.balanceCents;
+  @event(Deposited)
+  deposit(payload: { amountCents: number }): void {
+    this.balanceCents += payload.amountCents;
   }
 }
 
@@ -103,19 +79,25 @@ const persistence = await createPersistence({
 const app = new Application({
   name: "Accounts",
   persistence,
-  // `aggregates` is enough: every @on/@event topic is registered automatically.
+  // `aggregates` is enough: every `@event` type is registered automatically.
   aggregates: [Account],
 });
 
-const account = Account.open(crypto.randomUUID(), "Alice");
+const account = Account.create({ owner: "Alice" });
 await app.save(account);
 
-account.deposit(10_000);
+account.deposit({ amountCents: 10_000 });
 await app.save(account);
 
 const loaded = await app.repository.get(Account, account.id);
 console.log(loaded.balanceCents); // 10000
 ```
+
+There is exactly one way to declare a persistable aggregate:
+
+- `@aggregate({ topic, created })` supplies the stable aggregate topic and the created method.
+- `@event(EventType)` marks each command; its body is the projector and runs on trigger and replay.
+- Event types always come from `defineEvent(...)`, so the persisted topic is explicit.
 
 Switch to PostgreSQL by changing the persistence configuration:
 
@@ -145,21 +127,23 @@ tracking:         (application_name, notification_id) written with output events
 
 ### Aggregates
 
-- Subclass `Aggregate` with a constructor that accepts only the aggregate id.
-- Create instances through `Aggregate.create()` or static factories. Do not
-  trigger events from the constructor.
-- `trigger(eventType, data)` applies the event immediately and queues it in the
-  pending list.
-- `@on(EventType)` marks a projector. Handler errors leave the aggregate at its
+- Subclass `Aggregate` (or `SnapshotAggregate<TState>`) with a constructor that accepts only
+  the aggregate id.
+- Create instances through `Aggregate.create(data, { id? })`. Do not trigger events from the
+  constructor.
+- Declare commands with `@event(EventType)`. The method body is the projector: it applies the
+  event immediately and runs again on replay. Handler errors leave the aggregate at its
   previous version and do not queue the event.
-- `snapshotEvery` plus `toSnapshot()` / `fromSnapshot()` enables snapshots.
+- `@on(EventType)` is for consumers outside aggregates (`ProcessApplication` / `Projection`).
+  Aggregates use `@event` instead.
+- Extend `SnapshotAggregate<TState>` and set `static readonly stateClass` + `static readonly
+  snapshotEvery` to enable snapshots. There is no second snapshot hook to implement.
 
 ### Declarative aggregates (`@aggregate` / `@event`)
 
-The P0 syntax layer supports Python-like declarations:
-
 ```ts
 const Registered = defineEvent<{ name: string }>("dogs.Registered");
+const TrickAdded = defineEvent<{ trick: string }>("dogs.TrickAdded");
 
 @aggregate({ topic: "dogs.Dog", created: "register" })
 class Dog extends Aggregate {
@@ -171,42 +155,65 @@ class Dog extends Aggregate {
     this.name = payload.name;
   }
 
-  @event({ name: "TrickAdded", fields: ["trick"] })
-  addTrick(trick: string): void {
-    this.tricks.push(trick);
+  @event(TrickAdded)
+  addTrick(payload: { trick: string }): void {
+    this.tricks.push(payload.trick);
   }
 }
 
 const dog = Dog.create({ name: "Fido" });
-dog.addTrick("roll over");
+dog.addTrick({ trick: "roll over" });
 await app.save(dog);
 
-const loaded = await app.repository.get<Dog>(dog.id);
+const loaded = await app.repository.get(Dog, dog.id);
 ```
 
 Rules and behavior:
 
-- The decorated method body is the projector. It runs when the event is
-  triggered and again when the stream is replayed. Keep it deterministic and
-  free of external I/O.
-- Without `fields`, the command must receive a single object payload. With
-  `fields`, positional arguments are mapped to named event fields. TypeScript
-  has no runtime parameter names, so this mapping is explicit.
-- `@event("Name")` or bare `@event` generates an event type with topic
-  `${aggregateTopic}.${Name}`. Use `@event(EventClass)` or `{ topic }` for a
-  stable explicit topic.
-- `@aggregate({ created: "register" })` makes `Dog.create(data, { id })` invoke
-  that method. `@event({ created: true })` also marks a created method.
-- The first event of every stream stores `meta.originatorTopic`, so
-  `repository.get(id)` / `getById(id)` can resolve the aggregate class.
-  Explicit `get(AggregateClass, id)` always works.
-- `@aggregate({ initialVersion: 0 })` changes the created-event version.
-  `createId` supplies a custom id generator. Branded string IDs are supported
-  via `Aggregate<MyId>`.
-- `AggregateCreated` / `defineCreatedEvent` are available when you want an
-  explicit created-event marker.
-- A subclass static method named `create` shadows `Aggregate.create`; rename
-  custom factories or call the base static method explicitly.
+- `@aggregate({ topic })` is required. The topic is persisted, so never derive it from a
+  class name, method name, or file path.
+- Every command takes a single object payload. It becomes `event.data`; there is no implicit
+  positional-argument mapping.
+- The decorated method body is the projector. It runs when the event is triggered and again
+  when the stream is replayed. Keep it deterministic and free of external I/O.
+- `@aggregate({ created: "register" })` makes `Dog.create(data, { id })` invoke that method.
+  The created method must trigger exactly one event.
+- The first event of every stream stores `meta.originatorTopic`, so `repository.get(id)` /
+  `getById(id)` can resolve the aggregate class. `get(AggregateClass, id)` always works.
+- `initialVersion` and `createId` are options on `@aggregate`.
+- A subclass static method named `create` shadows `Aggregate.create`; rename custom factories
+  or call the base static method explicitly.
+- Snapshots use `SnapshotAggregate<TState>`; see [Snapshots](#snapshots).
+
+### Snapshots
+
+```ts
+class AccountState extends AggregateState {
+  owner = "";
+  balanceCents = 0;
+}
+
+@aggregate({ topic: "bank.Account", created: "open" })
+class Account extends SnapshotAggregate<AccountState> {
+  static readonly stateClass = AccountState;
+  static readonly snapshotEvery = 100;
+
+  @event(Deposited)
+  deposit(payload: { amountCents: number }): void {
+    this.state.balanceCents += payload.amountCents;
+  }
+
+  protected override assertValid(): void {
+    if (this.state.balanceCents < 0) throw new DomainInvariantError("Negative balance");
+  }
+}
+```
+
+- The state class declares fields only; behaviour and invariants stay on the aggregate.
+- `stateClass` is the single runtime anchor. There is no `@aggregate({ state })` option.
+- `assertValid()` runs after every applied event, including replay and snapshot restore.
+- Snapshots are written after the events commit; a snapshot failure is reported through
+  `onError` and never turns a committed save into a failure.
 
 ### Applications
 
@@ -251,7 +258,12 @@ const runner = new SingleThreadedRunner(system, {
 });
 
 // Or instances, when the process already owns them: no factory at all.
-const instances = new System({ pipes: [[ledger, audit, reporting]] });
+// Projections are first-class system nodes; the runner starts and stops them.
+const balances = new Balances();
+const instances = new System({
+  pipes: [[ledger, audit, reporting]],
+  projections: [{ projection: balances, source: ledger, startFrom: "beginning" }],
+});
 const runner2 = new SingleThreadedRunner(instances, { pollIntervalMs: 250 });
 
 await runner.start();
@@ -260,7 +272,7 @@ await runner2.start();
 // Both wait for the *persisted* tracking position, so it is a real
 // read-your-writes boundary.
 await audit.waitFor(notificationId, { timeoutMs: 5_000 });
-await balances.waitFor(notificationId, 5_000); // ProjectionRunner
+await runner2.getProjection(balances).waitFor(notificationId, 5_000);
 ```
 
 Leaders notify followers in-process after commit; polling is the fallback for
@@ -280,6 +292,7 @@ class Balances extends Projection {
   }
 }
 
+// Standalone use is still available when you do not run a System.
 const runner = new ProjectionRunner(new Balances(), {
   source: app,
   // `persistence` is inferred from the source; pass it only for a separate database.
@@ -288,6 +301,9 @@ const runner = new ProjectionRunner(new Balances(), {
 });
 await runner.start();
 ```
+
+Declaring it in `SystemOptions.projections` instead makes the projection start and stop with
+the runner, and `runner.getProjection(balances)` returns the live runner for `waitFor()`.
 
 If the read model lives in a different database, pass `persistence` explicitly and
 make handlers idempotent: delivery is at-least-once. Type the read model once and
@@ -312,12 +328,13 @@ Events are stored as `topic` + encoded `state`. The default `JsonTranscoder`
 supports JSON values plus `Date` and `bigint`. UUIDs and decimals should be
 stored as strings.
 
-Each event type has a stable topic string and a schema version:
+Each event type has a stable topic string and a schema version. Validation and upcasting are
+declared on the type itself; `TopicRegistry` only maps topics back to types.
 
 ```ts
 const Deposited = defineEvent<{ amountCents: number; currency: string }>("bank.MoneyDeposited", {
   schemaVersion: 2,
-  // Validated before an event is written and after upcasting.
+  // Checked before an event is written and again after upcasting on read.
   schema: (data) => typeof (data as { amountCents?: unknown }).amountCents === "number",
   // Contiguous chain: each step migrates exactly one version.
   upcast: [
@@ -326,8 +343,10 @@ const Deposited = defineEvent<{ amountCents: number; currency: string }>("bank.M
 });
 ```
 
-Never derive a topic from a class name or file path. A non-contiguous chain is
-rejected at definition time, not on the first replay.
+A failed `schema` throws `EventValidationError`. A non-contiguous chain is rejected at
+definition time, not on the first replay.
+
+Never derive a topic from a class name or file path.
 
 ## Configuration
 
@@ -355,8 +374,10 @@ interface PersistenceConfig {
 }
 ```
 
-`createTables` defaults to `true` for development. For production, run
-`ensureSchema()` yourself or manage the tables with your migration tool.
+`createTables` defaults to `true` for development. For production, pass `createTables: false`
+and run `await persistence.ensureSchema?.()` yourself (SQL adapters implement it) or manage
+the tables with your migration tool. `createPersistence<TSchema>()` types `persistence.db` as
+`Kysely<TSchema>` for read-model queries.
 
 ### Application options worth knowing
 
@@ -385,6 +406,7 @@ Errors are typed, so a transport layer can map them without matching strings:
 | `ConfigurationError`                       | Contradictory or incomplete wiring    | 500            |
 | `IllegalStateError`                        | Call made in a forbidden state        | 500            |
 | `ConcurrencyError`                         | Two writers raced on one stream       | 409            |
+| `EventValidationError`                     | An event payload failed its schema    | 500            |
 | `WaitTimeoutError`                         | Tracking position not reached in time | 503 / 504      |
 
 ## Schema
@@ -489,18 +511,18 @@ SQLite (libsql), and PostgreSQL (PGlite) adapters.
 ## Limitations
 
 - Single-process runner only. Use a PostgreSQL advisory lock (or a dedicated
-  worker) if you need leader election across processes.
+  worker) if you need leader election across processes. `advisoryLock: false` disables the
+  ordering guarantee for `notification_id`; only use it when writes are already serialized.
 - SQLite is intended for a single process. It is not a multi-writer database.
 - No aggregate instance cache in v1. A generic JavaScript deep copy loses class
   prototypes and `#private` fields.
 - Compression and encryption have interfaces but no built-in implementations.
-- P1/P2 parity items are still missing: automatic snapshots and snapshot
-  upcasting, aggregate cache, `EventSourcedLog`, `EventSourcedProjection`,
+- P1/P2 parity items are still missing: snapshot upcasting, aggregate cache, `EventSourcedLog`, `EventSourcedProjection`,
   `ApplicationSubscription` / PostgreSQL `LISTEN/NOTIFY`,
   `TrackingRecorder.wait`, multi-threaded/multi-process runners, built-in
   compression/encryption, the HTTP notification-log interface, and DCB.
-- Event payload validation is not enforced at runtime; use explicit schemas if
-  you need it.
+- Event payload validation runs only when an event type declares `schema`; otherwise payloads
+  are stored as-is.
 - The PostgreSQL adapter stores aggregate ids as `text`. Use UUID strings if you
   want UUID semantics.
 

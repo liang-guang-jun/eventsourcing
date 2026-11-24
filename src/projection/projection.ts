@@ -2,9 +2,9 @@ import { dispatch } from "../domain/handlers.js";
 import type { DomainEvent } from "../domain/types.js";
 import type { Tracking, Tx } from "../persistence/types.js";
 
-export interface ProjectionContext {
+export interface ProjectionContext<TSchema = any> {
   readonly tracking: Tracking;
-  readonly tx: Tx;
+  readonly tx: Tx<TSchema>;
 }
 
 export interface ProjectionOptions {

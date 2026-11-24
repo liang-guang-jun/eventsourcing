@@ -1,7 +1,7 @@
 import { prepareAggregate } from "./aggregate-decorator.js";
 import { OriginatorIdError, OriginatorVersionError } from "./errors.js";
 import { dispatch } from "./handlers.js";
-import { EVENT_COMMAND, aggregateTopicOf, type EventCommandMetadata } from "./metadata.js";
+import { EMIT_EVENT, aggregateTopicOf } from "./metadata.js";
 import type { DomainEvent, EventType } from "./types.js";
 
 export interface AggregateConstructor<
@@ -109,9 +109,12 @@ export abstract class Aggregate<TId extends string = string> {
   }
 
   /**
-   * Public entry point used by generated `@event` command methods.
+   * Internal entry point used by `@event` command methods.
+   *
+   * Keyed by a symbol so application code cannot bypass the command method that owns the
+   * invariants.
    */
-  triggerEvent<TData>(type: EventType<TData>, data: TData): void {
+  [EMIT_EVENT]<TData>(type: EventType<TData>, data: TData): void {
     this.trigger(type, data);
   }
 
@@ -167,7 +170,7 @@ export abstract class Aggregate<TId extends string = string> {
 
   /**
    * Creates an aggregate by invoking the method declared in
-   * `@aggregate({ created: "..." })` or marked with `@event({ created: true })`.
+   * `@aggregate({ created: "..." })`.
    *
    * The created method must trigger exactly one event.
    */
@@ -179,7 +182,7 @@ export abstract class Aggregate<TId extends string = string> {
     const metadata = prepareAggregate(this);
     if (!metadata.createdMethod) {
       throw new Error(
-        `Aggregate "${metadata.topic}" has no created method; use @aggregate({ created: "..." }) or @event({ created: true })`,
+        `Aggregate "${metadata.topic}" has no created method; use @aggregate({ topic, created: "..." })`,
       );
     }
 
@@ -200,20 +203,7 @@ export abstract class Aggregate<TId extends string = string> {
       );
     }
 
-    const command = (created as unknown as Record<symbol, EventCommandMetadata | undefined>)[
-      EVENT_COMMAND
-    ];
-
-    if (command?.fields) {
-      created.apply(
-        aggregate,
-        command.fields.map((field) => (data as Record<string, unknown>)[field]),
-      );
-    } else if (command?.projector.length === 0) {
-      created.call(aggregate);
-    } else {
-      created.call(aggregate, data);
-    }
+    created.call(aggregate, data);
 
     if (aggregate.pendingEvents.length !== 1) {
       throw new Error(

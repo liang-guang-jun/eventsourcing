@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { Aggregate } from "../domain/aggregate.js";
 import type { DomainEvent } from "../domain/types.js";
 import { ConfigurationError, IllegalStateError, WaitTimeoutError } from "../domain/errors.js";
@@ -39,8 +40,8 @@ export abstract class Follower extends Application {
   private readonly inbox: RecordingEvent[] = [];
   private readonly processingLock = new AsyncMutex();
   private readonly trackingNameFor: (leaderName: string) => string;
+  private readonly inPolicy = new AsyncLocalStorage<true>();
   private draining = false;
-  private processing = false;
 
   constructor(options: FollowerOptions) {
     super(options);
@@ -160,7 +161,7 @@ export abstract class Follower extends Application {
   }
 
   override async save(...aggregates: Aggregate<any>[]): Promise<Recording[]> {
-    if (this.processing) {
+    if (this.inPolicy.getStore()) {
       throw new IllegalStateError(
         "Do not call save() inside a policy. Use ctx.collect(aggregate) or ctx.emit(event).",
       );
@@ -169,7 +170,7 @@ export abstract class Follower extends Application {
   }
 
   override async saveEvents(events: readonly DomainEvent[]): Promise<Recording[]> {
-    if (this.processing) {
+    if (this.inPolicy.getStore()) {
       throw new IllegalStateError("Do not call saveEvents() inside a policy. Use ctx.emit(event).");
     }
     return super.saveEvents(events);
@@ -185,15 +186,12 @@ export abstract class Follower extends Application {
       }
 
       const context = new ProcessingContextImpl(tracking);
-      this.processing = true;
-      try {
-        await this.policy(event, context);
-      } finally {
-        this.processing = false;
-      }
+      await this.inPolicy.run(true, () => this.policy(event, context));
+
+      this.assertSnapshotConfiguration([...context.aggregates.values()]);
 
       const previousMax = await this.previousMaxNotificationId();
-      const result = await this.record(context.events, { tracking });
+      const result = await this.record(context.drainEvents(), { tracking });
       if (result.tracking === "already-processed") {
         return;
       }

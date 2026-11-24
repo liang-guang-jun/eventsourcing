@@ -1,10 +1,7 @@
 import type { AggregateConstructor } from "./aggregate.js";
-import type { AggregateStateConstructor } from "./aggregate-state.js";
 import { registerAggregate } from "./aggregate-registry.js";
-import { getOrCreateEventType } from "./event-generation.js";
 import {
   EVENT_COMMAND,
-  aggregateTopicOf,
   getAggregateMetadata,
   setAggregateMetadata,
   type AggregateMetadata,
@@ -12,18 +9,12 @@ import {
 } from "./metadata.js";
 
 export interface AggregateOptions {
-  readonly topic?: string;
-  /** Instance method name, or generated event name, of the created event. */
+  /** Stable topic persisted with every event of this aggregate. Required. */
+  readonly topic: string;
+  /** Instance method name of the created event. */
   readonly created?: string;
   readonly initialVersion?: number;
   readonly createId?: (data: unknown) => string;
-  /**
-   * The state class, when the aggregate keeps its data in an `AggregateState`.
-   *
-   * This is the runtime anchor for `SnapshotAggregate<TState>`: generics are erased, so the
-   * framework cannot construct the state without being told which class to use.
-   */
-  readonly state?: AggregateStateConstructor;
 }
 
 function collectEventMethods(
@@ -56,8 +47,10 @@ function collectEventMethods(
 }
 
 /**
- * Resolves generated event types, the created-event method, and aggregate
- * metadata. Safe to call multiple times.
+ * Resolves the created-event method and aggregate metadata.
+ *
+ * Safe to call multiple times. Every `@event` method must already carry an explicit event
+ * type; there are no generated topics.
  */
 export function prepareAggregate(ctor: AggregateConstructor<any, any>): AggregateMetadata {
   const existing = getAggregateMetadata(ctor);
@@ -65,46 +58,23 @@ export function prepareAggregate(ctor: AggregateConstructor<any, any>): Aggregat
     return existing;
   }
 
-  const topic = aggregateTopicOf(ctor);
-  if (!(ctor as { topic?: string }).topic) {
-    Object.defineProperty(ctor, "topic", {
-      value: topic,
-      configurable: true,
-      writable: true,
-    });
+  const topic = (ctor as { topic?: string }).topic ?? existing?.topic;
+  if (typeof topic !== "string" || topic.length === 0) {
+    throw new TypeError(
+      `Aggregate "${ctor.name}" has no topic; declare it with @aggregate({ topic: "..." })`,
+    );
   }
+
   const initialVersion =
     (ctor as { initialVersion?: number }).initialVersion ?? existing?.initialVersion ?? 1;
   const createId =
     (ctor as { createId?: (data: unknown) => string }).createId ?? existing?.createId;
-  const state = (ctor as { stateClass?: AggregateStateConstructor }).stateClass ?? existing?.state;
 
   const methods = collectEventMethods(ctor);
-  let createdMethod = existing?.createdMethod;
+  const createdMethod = existing?.createdMethod;
 
-  if (createdMethod !== undefined) {
-    const match = [...methods.entries()].find(
-      ([key, meta]) => key === createdMethod || meta.name === createdMethod,
-    );
-    if (!match) {
-      throw new TypeError(`Aggregate "${topic}" created method "${createdMethod}" was not found`);
-    }
-    createdMethod = match[0];
-  } else {
-    const match = [...methods.entries()].find(([, meta]) => meta.created === true);
-    if (match) {
-      createdMethod = match[0];
-    }
-  }
-
-  for (const [key, meta] of methods) {
-    if (!meta.type) {
-      const eventTopic = meta.topic ?? `${topic}.${meta.name}`;
-      meta.type = getOrCreateEventType(eventTopic, key === createdMethod || meta.created === true);
-    }
-    if (key === createdMethod) {
-      meta.created = true;
-    }
+  if (createdMethod !== undefined && !methods.has(createdMethod)) {
+    throw new TypeError(`Aggregate "${topic}" created method "${createdMethod}" was not found`);
   }
 
   const metadata: AggregateMetadata = {
@@ -112,7 +82,6 @@ export function prepareAggregate(ctor: AggregateConstructor<any, any>): Aggregat
     initialVersion,
     ...(createdMethod !== undefined ? { createdMethod } : {}),
     ...(createId !== undefined ? { createId } : {}),
-    ...(state !== undefined ? { state } : {}),
     prepared: true,
   };
 
@@ -125,19 +94,14 @@ function applyAggregateDecorator(
   ctor: AggregateConstructor<any, any>,
   options: AggregateOptions,
 ): AggregateConstructor<any, any> {
-  const existing = getAggregateMetadata(ctor);
-  const topic =
-    options.topic ??
-    (ctor as { topic?: string }).topic ??
-    (ctor as { name?: string }).name ??
-    "Aggregate";
-
-  if (!topic) {
-    throw new TypeError("Aggregate topic must not be empty");
+  if (typeof options?.topic !== "string" || options.topic.length === 0) {
+    throw new TypeError('@aggregate({ topic }) requires a non-empty stable topic');
   }
 
+  const existing = getAggregateMetadata(ctor);
+
   Object.defineProperty(ctor, "topic", {
-    value: topic,
+    value: options.topic,
     configurable: true,
     writable: true,
   });
@@ -158,17 +122,8 @@ function applyAggregateDecorator(
     });
   }
 
-  const state = options.state ?? existing?.state;
-  if (state !== undefined) {
-    Object.defineProperty(ctor, "stateClass", {
-      value: state,
-      configurable: true,
-      writable: true,
-    });
-  }
-
   setAggregateMetadata(ctor, {
-    topic,
+    topic: options.topic,
     initialVersion:
       options.initialVersion ??
       existing?.initialVersion ??
@@ -184,7 +139,6 @@ function applyAggregateDecorator(
       : existing?.createId !== undefined
         ? { createId: existing.createId }
         : {}),
-    ...(state !== undefined ? { state } : {}),
     prepared: false,
   });
 
@@ -192,13 +146,12 @@ function applyAggregateDecorator(
   return ctor;
 }
 
-export function aggregate(
-  optionsOrTarget?: AggregateOptions | AggregateConstructor<any, any>,
-): any {
-  if (typeof optionsOrTarget === "function") {
-    return applyAggregateDecorator(optionsOrTarget, {});
-  }
-
-  return (ctor: AggregateConstructor<any, any>) =>
-    applyAggregateDecorator(ctor, optionsOrTarget ?? {});
+/**
+ * Declares an aggregate and its stable topic.
+ *
+ * This is the only way to make an aggregate persistable: `topic` and `created` are explicit,
+ * and each command must use `@event(EventType)`.
+ */
+export function aggregate(options: AggregateOptions): (ctor: AggregateConstructor<any, any>) => any {
+  return (ctor: AggregateConstructor<any, any>) => applyAggregateDecorator(ctor, options);
 }

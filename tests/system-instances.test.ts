@@ -5,6 +5,7 @@ import { on } from "../src/domain/handlers.js";
 import { TopicRegistry } from "../src/domain/topic-registry.js";
 import { defineEvent, type DomainEvent } from "../src/domain/types.js";
 import { MemoryPersistence } from "../src/persistence/memory.js";
+import { Projection } from "../src/projection/projection.js";
 import { ProcessApplication } from "../src/system/process-application.js";
 import { SingleThreadedRunner } from "../src/system/runner.js";
 import { System } from "../src/system/system.js";
@@ -18,6 +19,15 @@ function topics(): TopicRegistry {
 }
 
 class Source extends Application {}
+
+class Recorder extends Projection {
+  readonly seen: string[] = [];
+
+  @on(Placed)
+  whenPlaced(event: DomainEvent<{ id: string }>): void {
+    this.seen.push(event.data.id);
+  }
+}
 
 class Sink extends ProcessApplication {
   readonly handled: string[] = [];
@@ -103,5 +113,60 @@ describe("System with instances", () => {
   it("explains a class node when no factory is supplied", async () => {
     const runner = new SingleThreadedRunner(new System({ pipes: [[Source, Sink]] }), {});
     await expect(runner.start()).rejects.toThrow(/createApplication/);
+  });
+
+  it("rejects cyclic pipes", () => {
+    const first = new Sink({
+      name: "First",
+      persistence: new MemoryPersistence(),
+      topics: topics(),
+    });
+    const second = new Sink({
+      name: "Second",
+      persistence: new MemoryPersistence(),
+      topics: topics(),
+    });
+
+    expect(() => new System({ pipes: [[first, second], [second, first]] })).toThrow(/acyclic/i);
+  });
+
+  it("rejects the same application declared as both class and instance", () => {
+    const source = new Source({
+      name: "Source",
+      persistence: new MemoryPersistence(),
+      topics: topics(),
+    });
+    expect(() => new System({ pipes: [[Source], [source]] })).toThrow(/both as a class/i);
+  });
+
+  it("starts and exposes a projection declared in the system", async () => {
+    const source = new Source({
+      name: "Source",
+      persistence: new MemoryPersistence(),
+      topics: topics(),
+    });
+    const projection = new Recorder();
+    const system = new System({
+      pipes: [[source]],
+      projections: [
+        { projection, source, startFrom: "beginning", pollIntervalMs: 5 },
+      ],
+    });
+    const runner = new SingleThreadedRunner(system, { pollIntervalMs: 5 });
+    await runner.start();
+
+    try {
+      await source.saveEvents([
+        new Placed(
+          { originatorId: "p-1", originatorVersion: 1, timestamp: new Date() },
+          { id: "p-1" },
+        ),
+      ]);
+
+      await runner.getProjection(projection).waitFor(1, 2_000);
+      expect(projection.seen).toEqual(["p-1"]);
+    } finally {
+      await runner.stop();
+    }
   });
 });

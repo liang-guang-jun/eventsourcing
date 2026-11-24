@@ -14,13 +14,13 @@ export interface ProjectionSource {
   readonly persistence?: Persistence;
 }
 
-export interface ProjectionRunnerOptions {
+export interface ProjectionRunnerOptions<TSchema = any> {
   readonly source: ProjectionSource;
   /**
    * Read-model store. Optional when `source` is an `Application`/`Follower`, whose persistence
    * is used; pass it explicitly only when the view lives in a different database.
    */
-  readonly persistence?: Persistence;
+  readonly persistence?: Persistence<TSchema>;
   readonly startFrom?: ProjectionStart;
   readonly pollIntervalMs?: number;
   readonly batchSize?: number;
@@ -29,16 +29,16 @@ export interface ProjectionRunnerOptions {
   readonly onError?: (error: unknown, projectionName: string) => void;
 }
 
-export class ProjectionRunner {
+export class ProjectionRunner<TSchema = any> {
   private readonly projection: Projection;
-  private readonly options: ProjectionRunnerOptions;
-  private readonly persistence: Persistence;
+  private readonly options: ProjectionRunnerOptions<TSchema>;
+  private readonly persistence: Persistence<TSchema>;
   private readonly controller = new AbortController();
   private readonly signal: AbortSignal;
   private loopPromise: Promise<void> | undefined;
   private started = false;
 
-  constructor(projection: Projection, options: ProjectionRunnerOptions) {
+  constructor(projection: Projection, options: ProjectionRunnerOptions<TSchema>) {
     this.projection = projection;
     this.options = options;
 

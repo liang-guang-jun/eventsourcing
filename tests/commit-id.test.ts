@@ -6,13 +6,14 @@ import { event } from "../src/domain/event-command.js";
 import { defineEvent } from "../src/domain/types.js";
 import { MemoryPersistence } from "../src/persistence/memory.js";
 
+const Opened = defineEvent<Record<string, never>>("commit.Opened");
 const Paid = defineEvent<{ amount: number }>("commit.Paid");
 
 @aggregate({ topic: "commit.Invoice", created: "open" })
 class Invoice extends Aggregate {
   total = 0;
 
-  @event("Opened")
+  @event(Opened)
   open(_: Record<string, never>): void {
     this.total = 0;
   }

@@ -5,7 +5,6 @@ import {
   type AggregateStateConstructor,
 } from "./aggregate-state.js";
 import { ConfigurationError } from "./errors.js";
-import { getAggregateMetadata } from "./metadata.js";
 
 /**
  * Base class for aggregates that keep their data in an {@link AggregateState} class.
@@ -24,8 +23,9 @@ import { getAggregateMetadata } from "./metadata.js";
  *   balanceCents = 0;
  * }
  *
- * @aggregate({ topic: "bank.Account", created: "open", state: AccountState })
+ * @aggregate({ topic: "bank.Account", created: "open" })
  * class Account extends SnapshotAggregate<AccountState> {
+ *   static readonly stateClass = AccountState;
  *   static readonly snapshotEvery = 100;
  *
  *   @event(Withdrawn)
@@ -43,8 +43,8 @@ import { getAggregateMetadata } from "./metadata.js";
  * Snapshots serialize `{ ...state }` (plain data only) and restore into a **real**
  * `AccountState` instance.
  *
- * The state class must be declared through `@aggregate({ state })`: generic parameters are
- * erased at runtime, so that option is the anchor the framework uses to construct it.
+ * The state class is declared once, as `static readonly stateClass`. Generic parameters are
+ * erased at runtime, so this static property is the anchor the framework uses to construct it.
  */
 export abstract class SnapshotAggregate<
   TState extends AggregateState = AggregateState,
@@ -115,19 +115,17 @@ export abstract class SnapshotAggregate<
   /**
    * Resolves the declared state class and instantiates it.
    *
-   * `@aggregate({ state })` is the runtime anchor; without it the framework cannot know which
-   * class to build, so this fails with an actionable message rather than guessing.
+   * `static readonly stateClass` is the runtime anchor; without it the framework cannot know
+   * which class to build, so this fails with an actionable message rather than guessing.
    */
   private static createState<TState extends AggregateState>(ctor: object): TState {
     const name = (ctor as { name?: string }).name ?? "<anonymous>";
-    const declared =
-      (ctor as { stateClass?: AggregateStateConstructor }).stateClass ??
-      getAggregateMetadata(ctor)?.state;
+    const declared = (ctor as { stateClass?: AggregateStateConstructor }).stateClass;
 
     if (declared === undefined) {
       throw new ConfigurationError(
         `Aggregate "${name}" extends SnapshotAggregate but declares no state class; ` +
-          "add `@aggregate({ state: AccountState })`",
+          "add `static readonly stateClass = AccountState`",
       );
     }
     if (!isAggregateStateClass(declared)) {

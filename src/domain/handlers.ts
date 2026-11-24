@@ -1,6 +1,5 @@
 import { TopicNotFoundError } from "./errors.js";
-import { getOrCreateEventType } from "./event-generation.js";
-import { EVENT_COMMAND, aggregateTopicOf, type EventCommandMetadata } from "./metadata.js";
+import { EVENT_COMMAND, type EventCommandMetadata } from "./metadata.js";
 import type { DomainEvent, EventType } from "./types.js";
 
 const HANDLER_TOPIC = Symbol.for("eventsourcing.handler.topic");
@@ -12,11 +11,7 @@ type Projector = (this: unknown, ...args: unknown[]) => unknown;
 
 type HandlerEntry =
   | { readonly kind: "on"; readonly handler: OnHandler }
-  | {
-      readonly kind: "event";
-      readonly projector: Projector;
-      readonly fields?: readonly string[];
-    };
+  | { readonly kind: "event"; readonly projector: Projector };
 
 type AnyMethodDecoratorContext = {
   readonly kind: string;
@@ -24,9 +19,10 @@ type AnyMethodDecoratorContext = {
 };
 
 /**
- * Marks a method as the projector for an event type.
+ * Marks a method as a consumer of an event type.
  *
- * Supports both TypeScript standard decorators and the legacy
+ * Used by `ProcessApplication` policies and `Projection` read models. Aggregate commands use
+ * `@event(EventType)` instead. Supports both TypeScript standard decorators and the legacy
  * `experimentalDecorators` transform.
  */
 export function on<TData>(type: EventType<TData>) {
@@ -56,7 +52,6 @@ const handlerCache = new WeakMap<object, Map<string, HandlerEntry>>();
 
 function buildHandlerMap(ctor: { prototype: object }): Map<string, HandlerEntry> {
   const handlers = new Map<string, HandlerEntry>();
-  const aggregateTopic = aggregateTopicOf(ctor);
 
   let prototype: object | null = ctor.prototype;
   while (prototype && prototype !== Object.prototype) {
@@ -79,20 +74,8 @@ function buildHandlerMap(ctor: { prototype: object }): Map<string, HandlerEntry>
       const meta = (member as unknown as Record<symbol, EventCommandMetadata | undefined>)[
         EVENT_COMMAND
       ];
-      if (meta) {
-        const type =
-          meta.type ??
-          getOrCreateEventType(
-            meta.topic ?? `${aggregateTopic}.${meta.name}`,
-            meta.created === true,
-          );
-        if (!handlers.has(type.topic)) {
-          handlers.set(type.topic, {
-            kind: "event",
-            projector: meta.projector,
-            ...(meta.fields !== undefined ? { fields: meta.fields } : {}),
-          });
-        }
+      if (meta && !handlers.has(meta.type.topic)) {
+        handlers.set(meta.type.topic, { kind: "event", projector: meta.projector });
       }
     }
     prototype = Object.getPrototypeOf(prototype) as object | null;
@@ -127,7 +110,6 @@ export function topicOfEvent(event: DomainEvent): string {
  */
 export function declaredEventTypes(ctor: { prototype: object }): EventType<any>[] {
   const types = new Map<string, EventType<any>>();
-  const aggregateTopic = aggregateTopicOf(ctor);
 
   let prototype: object | null = ctor.prototype;
   while (prototype && prototype !== Object.prototype) {
@@ -148,16 +130,8 @@ export function declaredEventTypes(ctor: { prototype: object }): EventType<any>[
       const meta = (member as unknown as Record<symbol, EventCommandMetadata | undefined>)[
         EVENT_COMMAND
       ];
-      if (meta) {
-        const type =
-          meta.type ??
-          getOrCreateEventType(
-            meta.topic ?? `${aggregateTopic}.${meta.name}`,
-            meta.created === true,
-          );
-        if (!types.has(type.topic)) {
-          types.set(type.topic, type);
-        }
+      if (meta && !types.has(meta.type.topic)) {
+        types.set(meta.type.topic, meta.type);
       }
     }
     prototype = Object.getPrototypeOf(prototype) as object | null;
@@ -180,18 +154,5 @@ export function dispatch(instance: object, event: DomainEvent, context?: unknown
     return entry.handler.call(instance, event, context);
   }
 
-  const data = event.data;
-  if (entry.fields) {
-    const record = (data ?? {}) as Record<string, unknown>;
-    return entry.projector.apply(
-      instance,
-      entry.fields.map((field) => record[field]),
-    );
-  }
-
-  if (entry.projector.length === 0) {
-    return entry.projector.call(instance);
-  }
-
-  return entry.projector.call(instance, data);
+  return entry.projector.call(instance, event.data);
 }

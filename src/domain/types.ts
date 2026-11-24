@@ -19,15 +19,6 @@ export abstract class DomainEvent<TData = unknown> {
   }
 }
 
-/**
- * Marker base class for aggregate-created events.
- *
- * The library also marks the first event of every stream with
- * `meta.originatorTopic`, so this marker is optional but useful for type-level
- * intent and API parity with the Python library.
- */
-export abstract class AggregateCreated<TData = unknown> extends DomainEvent<TData> {}
-
 /** A payload migration step: `fromVersion` -> `fromVersion + 1`. */
 export interface UpcastStep {
   readonly fromVersion: number;
@@ -38,10 +29,13 @@ export interface UpcastStep {
 /**
  * An event type's static definition.
  *
- * `schema` and `upcasters` are optional but declared on the type itself, so validation and
- * payload migration live next to the version they belong to instead of being registered
- * separately on a `TopicRegistry`.
+ * `schema` and `upcast` are declared on the type itself, so validation and
+ * payload migration live next to the version they belong to. The mapper reads
+ * both from here; there is no second registry to keep in sync.
  */
+/** Extracts the payload type from an `EventType`. */
+export type EventData<T extends EventType<any>> = T extends EventType<infer TData> ? TData : never;
+
 export interface EventType<TData = unknown> {
   readonly topic: string;
   readonly schemaVersion: number;
@@ -55,7 +49,7 @@ export interface EventType<TData = unknown> {
 
 export interface DefineEventOptions {
   schemaVersion?: number;
-  /** Payload predicate, checked before an event is created and after upcasting. */
+  /** Payload predicate, checked before an event is written and after upcasting. */
   schema?: (data: unknown) => boolean;
   /**
    * Contiguous payload migrations from older schema versions. Each step must migrate exactly
@@ -63,8 +57,6 @@ export interface DefineEventOptions {
    */
   upcast?: readonly UpcastStep[];
 }
-
-export type DefineCreatedEventOptions = DefineEventOptions;
 
 /** Asserts that upcasters form a contiguous chain ending at `schemaVersion`. */
 function assertUpcastChain(
@@ -152,26 +144,6 @@ export function defineEvent<TData>(
   }
   const schemaVersion = options.schemaVersion ?? 1;
   const type = class extends DomainEvent<TData> {
-    static readonly topic = topic;
-    static readonly schemaVersion = schemaVersion;
-  };
-  return eventHelpers(
-    topic,
-    schemaVersion,
-    options,
-    type as unknown as EventType<TData>,
-  ) as EventType<TData>;
-}
-
-export function defineCreatedEvent<TData>(
-  topic: string,
-  options: DefineCreatedEventOptions = {},
-): EventType<TData> {
-  if (!topic) {
-    throw new TypeError("Event topic must not be empty");
-  }
-  const schemaVersion = options.schemaVersion ?? 1;
-  const type = class extends AggregateCreated<TData> {
     static readonly topic = topic;
     static readonly schemaVersion = schemaVersion;
   };

@@ -124,9 +124,9 @@ async function changeBalance(
     const system = await getLedgerSystem();
     const account = await system.ledger.repository.get<Account>(accountId);
     if (kind === "deposit") {
-      account.deposit(amountCents);
+      account.deposit({ amountCents });
     } else {
-      account.withdraw(amountCents);
+      account.withdraw({ amountCents });
     }
     const recordings = await system.ledger.save(account);
     await settleReadModels(system, recordings.at(-1)?.notification.id);

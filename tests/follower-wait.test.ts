@@ -4,13 +4,13 @@ import type { ProcessingContext } from "../src/application/processing.js";
 import { Aggregate } from "../src/domain/aggregate.js";
 import { WaitTimeoutError } from "../src/domain/errors.js";
 import { on } from "../src/domain/handlers.js";
-import { defineCreatedEvent, defineEvent, type DomainEvent } from "../src/domain/types.js";
+import { defineEvent, type DomainEvent } from "../src/domain/types.js";
 import { MemoryPersistence } from "../src/persistence/memory.js";
 import { ProcessApplication } from "../src/system/process-application.js";
 
 const Raised = defineEvent<{ amount: number }>("follower.Raised");
 const Seen = defineEvent<{ amount: number }>("follower.Seen");
-const MirrorOpened = defineCreatedEvent<Record<string, never>>("follower.MirrorOpened");
+const MirrorOpened = defineEvent<Record<string, never>>("follower.MirrorOpened");
 
 class Source extends Aggregate {
   static readonly topic = "follower.Source";

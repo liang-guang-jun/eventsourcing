@@ -5,9 +5,8 @@ import { registerAggregate, resolveAggregate } from "../src/domain/aggregate-reg
 import { aggregate } from "../src/domain/aggregate-decorator.js";
 import { ConcurrencyError } from "../src/domain/errors.js";
 import { event } from "../src/domain/event-command.js";
-import { on } from "../src/domain/handlers.js";
 import { TopicRegistry } from "../src/domain/topic-registry.js";
-import { defineEvent, type DomainEvent } from "../src/domain/types.js";
+import { defineEvent } from "../src/domain/types.js";
 import { Mapper } from "../src/persistence/mapper.js";
 import { MemoryPersistence } from "../src/persistence/memory.js";
 import type { Persistence } from "../src/persistence/types.js";
@@ -30,15 +29,7 @@ class Account extends Aggregate {
     this.balance += payload.amount;
   }
 
-  @on(Opened)
-  private whenOpened(event: DomainEvent<{ owner: string }>): void {
-    this.owner = event.data.owner;
-  }
 
-  @on(Deposited)
-  private whenDeposited(event: DomainEvent<{ amount: number }>): void {
-    this.balance += event.data.amount;
-  }
 }
 
 /** A second aggregate that reuses the *same* topic, simulating two bounded contexts. */
@@ -51,10 +42,6 @@ class ShadowAccount extends Aggregate {
     this.owner = payload.owner;
   }
 
-  @on(Opened)
-  private whenOpened(event: DomainEvent<{ owner: string }>): void {
-    this.owner = event.data.owner;
-  }
 }
 
 describe("Persistence typed by the read-model schema", () => {
@@ -172,10 +159,7 @@ describe("Per-application aggregate registry", () => {
     await app.save(stale);
 
     await expect(app.save(stale2)).rejects.toBeInstanceOf(ConcurrencyError);
-
-    /** Local helper so the test reads as one scenario. */
-    type Stale = typeof stale;
-    const _unused: Stale | null = null;
-    void _unused;
+    // A failed save must not silently drop the caller's pending events.
+    expect(stale2.pendingEvents).toHaveLength(1);
   });
 });

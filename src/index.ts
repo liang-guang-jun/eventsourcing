@@ -8,12 +8,8 @@ export {
   SnapshotAggregate,
   type SnapshotAggregateConstructor,
 } from "./domain/snapshot-aggregate.js";
-export {
-  aggregate,
-  prepareAggregate,
-  type AggregateOptions,
-} from "./domain/aggregate-decorator.js";
-export { event, type EventOptions } from "./domain/event-command.js";
+export { aggregate, prepareAggregate, type AggregateOptions } from "./domain/aggregate-decorator.js";
+export { event } from "./domain/event-command.js";
 export {
   AGGREGATE_METADATA,
   EVENT_COMMAND,
@@ -23,12 +19,10 @@ export {
   type EventCommandMetadata,
 } from "./domain/metadata.js";
 export {
-  AggregateCreated,
   DomainEvent,
-  defineCreatedEvent,
   defineEvent,
-  type DefineCreatedEventOptions,
   type DefineEventOptions,
+  type EventData,
   type EventMeta,
   type EventType,
   type UpcastStep,
@@ -41,6 +35,7 @@ export {
   DeserializationError,
   DomainInvariantError,
   EventSourcingError,
+  EventValidationError,
   IllegalStateError,
   OriginatorIdError,
   OriginatorVersionError,
@@ -58,7 +53,7 @@ export {
   registeredAggregates,
   resolveAggregate,
 } from "./domain/aggregate-registry.js";
-export { TopicRegistry, type EventDescriptor, type Upcaster } from "./domain/topic-registry.js";
+export { TopicRegistry, type EventDescriptor } from "./domain/topic-registry.js";
 
 export {
   Application,
@@ -103,6 +98,7 @@ export {
   type SystemEdge,
   type SystemNode,
   type SystemOptions,
+  type SystemProjection,
 } from "./system/system.js";
 export type { RecordingEvent } from "./system/types.js";
 

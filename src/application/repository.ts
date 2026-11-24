@@ -7,16 +7,6 @@ import { EventStore } from "../persistence/event-store.js";
 import type { Mapper } from "../persistence/mapper.js";
 import type { Persistence, ReadOptions } from "../persistence/types.js";
 
-function isAggregateNotFound(error: unknown): boolean {
-  return (
-    error instanceof AggregateNotFoundError ||
-    (typeof error === "object" &&
-      error !== null &&
-      ((error as { name?: string }).name === "AggregateNotFoundError" ||
-        (error as { code?: string }).code === "AGGREGATE_NOT_FOUND"))
-  );
-}
-
 export interface RepositoryOptions {
   readonly persistence: Persistence;
   readonly mapper: Mapper;
@@ -64,27 +54,22 @@ export class Repository {
   }
 
   async exists(ctor: AggregateConstructor<any, any>, streamId: string): Promise<boolean> {
-    try {
-      await this.get(ctor, streamId);
-      return true;
-    } catch (error) {
-      if (isAggregateNotFound(error)) {
-        return false;
-      }
-      throw error;
-    }
+    prepareAggregate(ctor);
+    return this.hasStream(streamId);
   }
 
   async existsById(streamId: string): Promise<boolean> {
-    try {
-      await this.getById(streamId);
+    return this.hasStream(streamId);
+  }
+
+  /** Existence is a single-row probe; it never hydrates the aggregate. */
+  private async hasStream(streamId: string): Promise<boolean> {
+    const snapshots = await this.options.persistence.readSnapshots(streamId, { limit: 1 });
+    if (snapshots.length > 0) {
       return true;
-    } catch (error) {
-      if (isAggregateNotFound(error)) {
-        return false;
-      }
-      throw error;
     }
+    const events = await this.options.persistence.read(streamId, { limit: 1 });
+    return events.length > 0;
   }
 
   private async load<T extends Aggregate<any>>(

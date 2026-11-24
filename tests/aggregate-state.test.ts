@@ -4,9 +4,8 @@ import { aggregate } from "../src/domain/aggregate-decorator.js";
 import { AggregateState } from "../src/domain/aggregate-state.js";
 import { DomainInvariantError } from "../src/domain/errors.js";
 import { event } from "../src/domain/event-command.js";
-import { on } from "../src/domain/handlers.js";
 import { SnapshotAggregate } from "../src/domain/snapshot-aggregate.js";
-import { defineEvent, type DomainEvent } from "../src/domain/types.js";
+import { defineEvent } from "../src/domain/types.js";
 import { MemoryPersistence } from "../src/persistence/memory.js";
 
 const Opened = defineEvent<{ owner: string; balanceCents: number }>("state.AccountOpened");
@@ -29,8 +28,9 @@ class AccountState extends AggregateState {
  * The aggregate still gets snapshotting for free, and `assertValid()` runs after every
  * applied event — including replay.
  */
-@aggregate({ topic: "state.Account", created: "open", state: AccountState })
+@aggregate({ topic: "state.Account", created: "open" })
 class Account extends SnapshotAggregate<AccountState> {
+  static readonly stateClass = AccountState;
   static readonly snapshotEvery = 2;
 
   get owner(): string {
@@ -69,21 +69,8 @@ class Account extends SnapshotAggregate<AccountState> {
     this.state.balanceCents -= payload.amountCents;
   }
 
-  @on(Opened)
-  private whenOpened(event: DomainEvent<{ owner: string; balanceCents: number }>): void {
-    this.state.owner = event.data.owner.trim();
-    this.state.balanceCents = event.data.balanceCents;
-  }
 
-  @on(Deposited)
-  private whenDeposited(event: DomainEvent<{ amountCents: number }>): void {
-    this.state.balanceCents += event.data.amountCents;
-  }
 
-  @on(Withdrawn)
-  private whenWithdrawn(event: DomainEvent<{ amountCents: number }>): void {
-    this.state.balanceCents -= event.data.amountCents;
-  }
 
   /** Cross-event rule, declared on the aggregate (it owns the invariants). */
   protected override assertValid(): void {

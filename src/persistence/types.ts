@@ -54,12 +54,12 @@ export interface NotificationOptions {
   readonly inclusiveOfStart?: boolean;
 }
 
-export interface Tx {
+export interface Tx<TSchema = any> {
   /**
    * The underlying Kysely transaction for SQL adapters. Undefined for the
    * in-memory adapter.
    */
-  readonly db?: Kysely<any>;
+  readonly db?: Kysely<TSchema>;
 
   /**
    * Advances the tracking position for the given application name.
@@ -102,7 +102,10 @@ export interface Persistence<TSchema = any> {
 
   readSnapshots(streamId: string, options?: ReadOptions): Promise<StoredEvent[]>;
 
-  transaction<T>(fn: (tx: Tx) => Promise<T>): Promise<T>;
+  transaction<T>(fn: (tx: Tx<TSchema>) => Promise<T>): Promise<T>;
+
+  /** Creates the framework tables. SQL adapters implement this; the memory adapter does not. */
+  ensureSchema?(): Promise<void>;
 
   acquireLock?(name: string): Promise<() => Promise<void>>;
 

@@ -1,4 +1,4 @@
-import { DeserializationError } from "../domain/errors.js";
+import { DeserializationError, EventValidationError, UpcastError } from "../domain/errors.js";
 import type { TopicRegistry } from "../domain/topic-registry.js";
 import type { DomainEvent } from "../domain/types.js";
 import type { Cipher, Compressor } from "./codec.js";
@@ -63,6 +63,11 @@ export class Mapper {
 
   async toStoredEvent(event: DomainEvent): Promise<StoredEvent> {
     const descriptor = this.registry.describe(event);
+    const type = this.registry.resolve(descriptor.topic);
+    // Validate on write too: a bad payload must never reach the store.
+    if (type.validate !== undefined && !type.validate(event.data)) {
+      throw new EventValidationError(descriptor.topic, "write");
+    }
     const envelope: EventEnvelope = {
       schemaVersion: descriptor.schemaVersion,
       timestamp: event.meta.timestamp.toISOString(),
@@ -94,15 +99,17 @@ export class Mapper {
         throw new TypeError("Event schema version must be >= 1");
       }
 
-      const data =
-        storedVersion < type.schemaVersion
-          ? this.registry.applyUpcasters(
-              stored.topic,
-              envelope.data,
-              storedVersion,
-              type.schemaVersion,
-            )
-          : envelope.data;
+      let data = envelope.data;
+      if (storedVersion < type.schemaVersion) {
+        if (type.upgrade === undefined) {
+          throw new UpcastError(stored.topic, storedVersion, storedVersion + 1);
+        }
+        data = type.upgrade(data, storedVersion);
+      }
+      // Validate after upcasting, so the projector always sees a payload at the current schema.
+      if (type.validate !== undefined && !type.validate(data)) {
+        throw new EventValidationError(stored.topic, "read");
+      }
 
       const timestamp = new Date(String(envelope.timestamp));
       if (Number.isNaN(timestamp.getTime())) {

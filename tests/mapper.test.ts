@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { DeserializationError } from "../src/domain/errors.js";
+import { DeserializationError, EventValidationError } from "../src/domain/errors.js";
 import { TopicRegistry } from "../src/domain/topic-registry.js";
 import { defineEvent, DomainEvent } from "../src/domain/types.js";
 import { Mapper } from "../src/persistence/mapper.js";
@@ -64,25 +64,73 @@ describe("Mapper", () => {
     expect(decoded.meta.timestamp.toISOString()).toBe("2026-02-03T04:05:06.000Z");
   });
 
-  it("upcasts older schema versions", async () => {
-    const registry = new TopicRegistry([Opened]);
-    registry.upcast("test.v2.Opened", 1, (data) => {
-      const old = data as { balance: number };
-      return {
-        balance: old.balance,
-        at: new Date("2026-01-01T00:00:00.000Z"),
-        big: 1n,
-      };
+  it("upcasts older schema versions from the event type", async () => {
+    const UpcastOpened = defineEvent<{
+      balance: number;
+      at: Date;
+      big: bigint;
+    }>("test.upcast.Opened", {
+      schemaVersion: 2,
+      upcast: [
+        {
+          fromVersion: 1,
+          toVersion: 2,
+          upcast: (data) => {
+            const old = data as { balance: number };
+            return {
+              balance: old.balance,
+              at: new Date("2026-01-01T00:00:00.000Z"),
+              big: 1n,
+            };
+          },
+        },
+      ],
     });
-
-    const mapper = new Mapper({ registry });
-    const decoded = await mapper.toDomainEvent(stored("test.v2.Opened", 1, { balance: 42 }, 1));
+    const mapper = new Mapper({ registry: new TopicRegistry([UpcastOpened]) });
+    const decoded = await mapper.toDomainEvent(
+      stored("test.upcast.Opened", 1, { balance: 42 }, 1),
+    );
 
     expect(decoded.data).toEqual({
       balance: 42,
       at: new Date("2026-01-01T00:00:00.000Z"),
       big: 1n,
     });
+  });
+
+  it("validates payloads before writing", async () => {
+    const Validated = defineEvent<{ amount: number }>("test.Validated", {
+      schema: (data) =>
+        typeof data === "object" &&
+        data !== null &&
+        typeof (data as { amount?: unknown }).amount === "number",
+    });
+    const mapper = new Mapper({ registry: new TopicRegistry([Validated]) });
+    const event = new Validated(
+      { originatorId: "s", originatorVersion: 1, timestamp: new Date() },
+      { amount: "nope" as unknown as number },
+    );
+
+    await expect(mapper.toStoredEvent(event)).rejects.toBeInstanceOf(EventValidationError);
+  });
+
+  it("validates a payload after upcasting", async () => {
+    const Validated = defineEvent<{ amount: number }>("test.ValidatedUpcast", {
+      schemaVersion: 2,
+      schema: (data) => typeof (data as { amount?: unknown }).amount === "number",
+      upcast: [
+        {
+          fromVersion: 1,
+          toVersion: 2,
+          upcast: (data) => ({ amount: String((data as { amount: unknown }).amount) }),
+        },
+      ],
+    });
+    const mapper = new Mapper({ registry: new TopicRegistry([Validated]) });
+
+    await expect(
+      mapper.toDomainEvent(stored("test.ValidatedUpcast", 1, { amount: 3 }, 1)),
+    ).rejects.toBeInstanceOf(DeserializationError);
   });
 
   it("fails when an upcaster is missing", async () => {

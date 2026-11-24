@@ -6,8 +6,8 @@
  *
  * Using a *class* (not an `interface`) is what removes the duplication: TypeScript erases
  * generic type arguments, so `SnapshotAggregate<AccountState>` alone tells the runtime
- * nothing. A class is both a type *and* a value, so `@aggregate({ state })` can hand the
- * constructor to the framework, which instantiates it and copies plain data in and out.
+ * nothing. A class is both a type *and* a value, so `static readonly stateClass = AccountState`
+ * hands the constructor to the framework, which instantiates it and copies plain data in and out.
  *
  * ```ts
  * class AccountState extends AggregateState {
@@ -15,8 +15,9 @@
  *   balanceCents = 0;
  * }
  *
- * @aggregate({ topic: "bank.Account", created: "open", state: AccountState })
+ * @aggregate({ topic: "bank.Account", created: "open" })
  * class Account extends SnapshotAggregate<AccountState> {
+ *   static readonly stateClass = AccountState;
  *   @event(Deposited)
  *   deposit(payload: { amountCents: number }): void {
  *     if (payload.amountCents <= 0) throw new DomainInvariantError("Amount must be positive");

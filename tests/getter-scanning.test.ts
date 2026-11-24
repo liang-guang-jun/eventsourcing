@@ -3,9 +3,8 @@ import { Application } from "../src/application/application.js";
 import { aggregate } from "../src/domain/aggregate-decorator.js";
 import { AggregateState } from "../src/domain/aggregate-state.js";
 import { event } from "../src/domain/event-command.js";
-import { on } from "../src/domain/handlers.js";
 import { SnapshotAggregate } from "../src/domain/snapshot-aggregate.js";
-import { defineEvent, type DomainEvent } from "../src/domain/types.js";
+import { defineEvent } from "../src/domain/types.js";
 import { MemoryPersistence } from "../src/persistence/memory.js";
 
 const Opened = defineEvent<{ owner: string }>("getter.Opened");
@@ -18,8 +17,9 @@ class GetterState extends AggregateState {
  * Getters are a normal way to read state, so decoration must not invoke them: at decoration
  * time no instance exists, so `this.state` is undefined and the getter would throw.
  */
-@aggregate({ topic: "getter.Account", created: "open", state: GetterState })
+@aggregate({ topic: "getter.Account", created: "open" })
 class Account extends SnapshotAggregate<GetterState> {
+  static readonly stateClass = GetterState;
   static readonly snapshotEvery = 5;
 
   get owner(): string {
@@ -36,10 +36,6 @@ class Account extends SnapshotAggregate<GetterState> {
     this.state.owner = payload.owner;
   }
 
-  @on(Opened)
-  private whenOpened(event: DomainEvent<{ owner: string }>): void {
-    this.state.owner = event.data.owner;
-  }
 }
 
 describe("prototype scanning never invokes getters", () => {

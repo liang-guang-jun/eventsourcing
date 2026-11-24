@@ -72,6 +72,19 @@ export class UpcastError extends EventSourcingError {
   }
 }
 
+/** Raised when an event payload fails the `schema` declared on its event type. */
+export class EventValidationError extends EventSourcingError {
+  readonly code = "EVENT_VALIDATION_FAILED";
+  readonly topic: string;
+
+  constructor(topic: string, phase: "write" | "read") {
+    super(
+      `Event "${topic}" failed schema validation on ${phase === "write" ? "write" : "read"}`,
+    );
+    this.topic = topic;
+  }
+}
+
 export class RunnerLockError extends EventSourcingError {
   constructor(name: string) {
     super(`Could not acquire the runner lock for "${name}"`);

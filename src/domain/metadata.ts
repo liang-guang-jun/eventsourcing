@@ -1,15 +1,12 @@
-import type { AggregateStateConstructor } from "./aggregate-state.js";
 import type { EventType } from "./types.js";
 
 export const AGGREGATE_METADATA = Symbol.for("eventsourcing.aggregate.metadata");
 export const EVENT_COMMAND = Symbol.for("eventsourcing.event.command");
+/** Internal entry point used by the `@event` wrapper to emit an event. */
+export const EMIT_EVENT = Symbol.for("eventsourcing.emit.event");
 
 export interface EventCommandMetadata {
-  readonly name: string;
-  readonly topic?: string;
-  readonly fields?: readonly string[];
-  created?: boolean;
-  type?: EventType<any>;
+  readonly type: EventType<any>;
   readonly projector: (this: any, ...args: any[]) => unknown;
 }
 
@@ -18,8 +15,6 @@ export interface AggregateMetadata {
   readonly initialVersion: number;
   readonly createdMethod?: string;
   readonly createId?: (data: unknown) => string;
-  /** The `AggregateState` subclass declared through `@aggregate({ state })`. */
-  readonly state?: AggregateStateConstructor;
   readonly prepared?: boolean;
 }
 

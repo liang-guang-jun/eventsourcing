@@ -1,8 +1,5 @@
-import { TopicNotFoundError, UpcastError } from "./errors.js";
-import { generatedEventType } from "./event-generation.js";
+import { TopicNotFoundError } from "./errors.js";
 import type { DomainEvent, EventType } from "./types.js";
-
-export type Upcaster = (data: unknown) => unknown;
 
 export interface EventDescriptor {
   readonly topic: string;
@@ -10,13 +7,14 @@ export interface EventDescriptor {
 }
 
 /**
- * Per-application registry of event topics and schema upcasters.
+ * Per-application registry of event topics.
  *
- * Topics are persisted in the event store, so they must be stable strings.
+ * Topics are persisted in the event store, so they must be stable strings. Validation and
+ * upcasting live on the `EventType` itself (see `defineEvent`); this registry only resolves
+ * a topic to its type.
  */
 export class TopicRegistry {
   private readonly types = new Map<string, EventType<any>>();
-  private readonly upcasters = new Map<string, Map<number, Upcaster>>();
 
   constructor(types: Iterable<EventType<any>> = []) {
     for (const type of types) {
@@ -37,11 +35,11 @@ export class TopicRegistry {
   }
 
   has(topic: string): boolean {
-    return this.types.has(topic) || generatedEventType(topic) !== undefined;
+    return this.types.has(topic);
   }
 
   resolve(topic: string): EventType<any> {
-    const type = this.types.get(topic) ?? generatedEventType(topic);
+    const type = this.types.get(topic);
     if (!type) {
       throw new TopicNotFoundError(topic);
     }
@@ -57,27 +55,5 @@ export class TopicRegistry {
       topic: ctor.topic,
       schemaVersion: typeof ctor.schemaVersion === "number" ? ctor.schemaVersion : 1,
     };
-  }
-
-  upcast(topic: string, fromVersion: number, upcaster: Upcaster): this {
-    let byVersion = this.upcasters.get(topic);
-    if (!byVersion) {
-      byVersion = new Map();
-      this.upcasters.set(topic, byVersion);
-    }
-    byVersion.set(fromVersion, upcaster);
-    return this;
-  }
-
-  applyUpcasters(topic: string, data: unknown, fromVersion: number, toVersion: number): unknown {
-    let value = data;
-    for (let version = fromVersion; version < toVersion; version += 1) {
-      const upcaster = this.upcasters.get(topic)?.get(version);
-      if (!upcaster) {
-        throw new UpcastError(topic, version, version + 1);
-      }
-      value = upcaster(value);
-    }
-    return value;
   }
 }
