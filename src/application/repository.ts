@@ -7,6 +7,16 @@ import { EventStore } from "../persistence/event-store.js";
 import type { Mapper } from "../persistence/mapper.js";
 import type { Persistence, ReadOptions } from "../persistence/types.js";
 
+function isAggregateNotFound(error: unknown): boolean {
+  return (
+    error instanceof AggregateNotFoundError ||
+    (typeof error === "object" &&
+      error !== null &&
+      ((error as { name?: string }).name === "AggregateNotFoundError" ||
+        (error as { code?: string }).code === "AGGREGATE_NOT_FOUND"))
+  );
+}
+
 export interface RepositoryOptions {
   readonly persistence: Persistence;
   readonly mapper: Mapper;
@@ -58,7 +68,7 @@ export class Repository {
       await this.get(ctor, streamId);
       return true;
     } catch (error) {
-      if (error instanceof AggregateNotFoundError) {
+      if (isAggregateNotFound(error)) {
         return false;
       }
       throw error;
@@ -70,7 +80,7 @@ export class Repository {
       await this.getById(streamId);
       return true;
     } catch (error) {
-      if (error instanceof AggregateNotFoundError) {
+      if (isAggregateNotFound(error)) {
         return false;
       }
       throw error;

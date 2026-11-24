@@ -6,6 +6,7 @@ export class EventSourcingError extends Error {
 }
 
 export class ConcurrencyError extends EventSourcingError {
+  readonly code = "CONCURRENCY_CONFLICT";
   readonly streamId: string;
   readonly expectedVersion: number;
 
@@ -32,6 +33,8 @@ export class OriginatorVersionError extends EventSourcingError {
 }
 
 export class AggregateNotFoundError extends EventSourcingError {
+  readonly code = "AGGREGATE_NOT_FOUND";
+
   constructor(streamId: string, version?: number) {
     super(
       version === undefined
