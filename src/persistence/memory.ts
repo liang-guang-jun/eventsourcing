@@ -24,6 +24,14 @@ export class MemoryPersistence implements Persistence {
     events: readonly StoredEvent[],
     options?: AppendOptions,
   ): Promise<{ notificationIds: number[]; tracking: TrackingResult }> {
+    return this.appendInternal(events, options);
+  }
+
+  /** @internal */
+  async appendInternal(
+    events: readonly StoredEvent[],
+    options?: AppendOptions,
+  ): Promise<{ notificationIds: number[]; tracking: TrackingResult }> {
     const tracking = options?.tracking;
     if (tracking) {
       const current = this.tracking.get(tracking.applicationName);
@@ -127,6 +135,7 @@ export class MemoryPersistence implements Persistence {
     try {
       return await fn({
         recordTracking: async (tracking) => this.recordTracking(tracking),
+        append: (events, options) => this.appendInternal(events, options),
       });
     } catch (error) {
       this.restore(backup);

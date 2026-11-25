@@ -126,8 +126,8 @@ describe("Per-application aggregate registry", () => {
     void first;
     void second;
 
-    // The global registry must not have been hijacked by the second application.
-    expect(resolveAggregate("iso.Account")).toBeDefined();
+    // Decoration no longer writes to the process-wide registry.
+    expect(resolveAggregate("iso.Account")).toBeUndefined();
 
     const account = Account.create({ owner: "Bob" });
     const loaded = await first.repository.get(Account, account.id).catch((error: unknown) => {

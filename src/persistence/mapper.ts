@@ -128,7 +128,7 @@ export class Mapper {
         data,
       );
     } catch (error) {
-      if (error instanceof DeserializationError) {
+      if (error instanceof DeserializationError || error instanceof EventValidationError) {
         throw error;
       }
       throw new DeserializationError(stored.topic, { cause: error });

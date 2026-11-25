@@ -1,4 +1,7 @@
 export class EventSourcingError extends Error {
+  /** Stable, machine-readable identifier. Subclasses narrow it. */
+  readonly code: string = "EVENT_SOURCING_ERROR";
+
   constructor(message: string, options?: ErrorOptions) {
     super(message, options);
     this.name = new.target.name;
@@ -6,7 +9,7 @@ export class EventSourcingError extends Error {
 }
 
 export class ConcurrencyError extends EventSourcingError {
-  readonly code = "CONCURRENCY_CONFLICT";
+  override readonly code = "CONCURRENCY_CONFLICT";
   readonly streamId: string;
   readonly expectedVersion: number;
 
@@ -21,19 +24,23 @@ export class ConcurrencyError extends EventSourcingError {
 }
 
 export class OriginatorIdError extends EventSourcingError {
+  override readonly code = "ORIGINATOR_ID_MISMATCH";
+
   constructor(expected: string, actual: string) {
     super(`Event originator id "${actual}" does not match aggregate id "${expected}"`);
   }
 }
 
 export class OriginatorVersionError extends EventSourcingError {
+  override readonly code = "ORIGINATOR_VERSION_MISMATCH";
+
   constructor(expected: number, actual: number) {
     super(`Event version ${actual} does not follow aggregate version ${expected - 1}`);
   }
 }
 
 export class AggregateNotFoundError extends EventSourcingError {
-  readonly code = "AGGREGATE_NOT_FOUND";
+  override readonly code = "AGGREGATE_NOT_FOUND";
 
   constructor(streamId: string, version?: number) {
     super(
@@ -45,6 +52,8 @@ export class AggregateNotFoundError extends EventSourcingError {
 }
 
 export class AggregateTopicError extends EventSourcingError {
+  override readonly code = "AGGREGATE_TOPIC";
+
   constructor(streamId: string, expectedTopic?: string, actualTopic?: string) {
     super(
       expectedTopic !== undefined && actualTopic !== undefined
@@ -57,18 +66,24 @@ export class AggregateTopicError extends EventSourcingError {
 }
 
 export class TopicNotFoundError extends EventSourcingError {
+  override readonly code = "TOPIC_NOT_FOUND";
+
   constructor(topic: string) {
     super(`No event type is registered for topic "${topic}"`);
   }
 }
 
 export class DeserializationError extends EventSourcingError {
+  override readonly code = "DESERIALIZATION_FAILED";
+
   constructor(topic: string, options?: ErrorOptions) {
     super(`Failed to deserialize event with topic "${topic}"`, options);
   }
 }
 
 export class UpcastError extends EventSourcingError {
+  override readonly code = "MISSING_UPCASTER";
+
   constructor(topic: string, from: number, to: number) {
     super(`Missing upcaster for topic "${topic}" from schema version ${from} to ${to}`);
   }
@@ -76,7 +91,7 @@ export class UpcastError extends EventSourcingError {
 
 /** Raised when an event payload fails the `schema` declared on its event type. */
 export class EventValidationError extends EventSourcingError {
-  readonly code = "EVENT_VALIDATION_FAILED";
+  override readonly code = "EVENT_VALIDATION_FAILED";
   readonly topic: string;
 
   constructor(topic: string, phase: "write" | "read") {
@@ -86,6 +101,8 @@ export class EventValidationError extends EventSourcingError {
 }
 
 export class RunnerLockError extends EventSourcingError {
+  override readonly code = "RUNNER_LOCK";
+
   constructor(name: string) {
     super(`Could not acquire the runner lock for "${name}"`);
   }
@@ -98,7 +115,7 @@ export class RunnerLockError extends EventSourcingError {
  * surface it as a 500, never as a client error.
  */
 export class ConfigurationError extends EventSourcingError {
-  readonly code = "CONFIGURATION_ERROR";
+  override readonly code = "CONFIGURATION_ERROR";
 }
 
 /**
@@ -106,12 +123,12 @@ export class ConfigurationError extends EventSourcingError {
  * runner twice, or saving from inside a policy.
  */
 export class IllegalStateError extends EventSourcingError {
-  readonly code = "ILLEGAL_STATE";
+  override readonly code = "ILLEGAL_STATE";
 }
 
 /** Raised when waiting for a tracking position exceeds its timeout. */
 export class WaitTimeoutError extends EventSourcingError {
-  readonly code = "WAIT_TIMEOUT";
+  override readonly code = "WAIT_TIMEOUT";
   readonly target: number;
   readonly current: number;
 
@@ -132,7 +149,7 @@ export class WaitTimeoutError extends EventSourcingError {
  *
  * ```ts
  * class InsufficientFunds extends DomainInvariantError {
- *   readonly code = "INSUFFICIENT_FUNDS";
+ *   override readonly code = "INSUFFICIENT_FUNDS";
  * }
  * ```
  *

@@ -66,6 +66,9 @@ export interface Tx<TSchema = any> {
    * Returns false when the position has already been processed.
    */
   recordTracking(tracking: Tracking): Promise<boolean>;
+
+  /** Appends events inside this transaction. */
+  append(events: readonly StoredEvent[], options?: AppendOptions): Promise<AppendResult>;
 }
 
 /**

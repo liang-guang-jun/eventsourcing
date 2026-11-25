@@ -1,6 +1,6 @@
 import { prepareAggregate } from "../domain/aggregate-decorator.js";
 import { isSnapshotAggregate } from "../domain/snapshot-aggregate.js";
-import { AggregateRegistry, resolveAggregate } from "../domain/aggregate-registry.js";
+import { AggregateRegistry } from "../domain/aggregate-registry.js";
 import type { Aggregate, AggregateConstructor } from "../domain/aggregate.js";
 import { ConfigurationError, IllegalStateError } from "../domain/errors.js";
 import { declaredEventTypes } from "../domain/handlers.js";
@@ -132,10 +132,10 @@ export class Application {
     this.repository = new Repository({
       persistence: this.persistence,
       mapper: this.mapper,
-      // Application-scoped registry wins, so two bounded contexts may reuse a topic. The
-      // process-wide registry stays as a fallback so `getById()` still resolves an aggregate
-      // that was decorated but not listed in `aggregates`.
-      resolveAggregate: (topic) => this.aggregates.resolve(topic) ?? resolveAggregate(topic),
+      // Only the application-scoped registry resolves by id. `getById()` therefore requires
+      // the aggregate to be listed in `ApplicationOptions.aggregates`; there is no hidden
+      // process-wide fallback.
+      resolveAggregate: (topic) => this.aggregates.resolve(topic),
     });
     this.notificationLog = new NotificationLog(
       this.persistence,
@@ -297,10 +297,9 @@ export class Application {
       return;
     }
 
-    const event: RecordingEvent = {
-      leaderName: this.name,
-      recordings,
-    };
+    // A push is only a wake-up: followers re-read from their persisted tracking position, so
+    // missed events are pulled and a slow follower never accumulates an in-memory inbox.
+    const event: RecordingEvent = { leaderName: this.name };
 
     for (const follower of this.followers) {
       try {

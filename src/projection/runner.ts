@@ -3,6 +3,7 @@ import { ConfigurationError, IllegalStateError, WaitTimeoutError } from "../doma
 import type { Mapper } from "../persistence/mapper.js";
 import type { Persistence } from "../persistence/types.js";
 import { delay } from "../util/delay.js";
+import { WaiterSet } from "../util/waiters.js";
 import type { Projection } from "./projection.js";
 
 export type ProjectionStart = "beginning" | "now" | number;
@@ -35,6 +36,7 @@ export class ProjectionRunner<TSchema = any> {
   private readonly persistence: Persistence<TSchema>;
   private readonly controller = new AbortController();
   private readonly signal: AbortSignal;
+  private readonly waiters = new WaiterSet();
   private loopPromise: Promise<void> | undefined;
   private started = false;
 
@@ -70,6 +72,7 @@ export class ProjectionRunner<TSchema = any> {
 
   async stop(): Promise<void> {
     this.controller.abort();
+    this.waiters.notify();
     await this.loopPromise;
     this.started = false;
   }
@@ -82,10 +85,12 @@ export class ProjectionRunner<TSchema = any> {
       if (current >= notificationId) {
         return;
       }
-      if (Date.now() - startedAt > timeoutMs) {
+      const remaining = timeoutMs - (Date.now() - startedAt);
+      if (remaining <= 0) {
         throw new WaitTimeoutError(this.projection.name, notificationId, current);
       }
-      await delay(10);
+      // Wake on our own commit; the timeout catches progress from another process.
+      await this.waiters.wait(Math.min(250, remaining));
     }
   }
 
@@ -140,6 +145,7 @@ export class ProjectionRunner<TSchema = any> {
           });
 
           position = notification.id + 1;
+          this.waiters.notify();
         }
       } catch (error) {
         if (this.signal.aborted) {

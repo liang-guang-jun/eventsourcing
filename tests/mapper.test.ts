@@ -128,7 +128,7 @@ describe("Mapper", () => {
 
     await expect(
       mapper.toDomainEvent(stored("test.ValidatedUpcast", 1, { amount: 3 }, 1)),
-    ).rejects.toBeInstanceOf(DeserializationError);
+    ).rejects.toBeInstanceOf(EventValidationError);
   });
 
   it("fails when an upcaster is missing", async () => {

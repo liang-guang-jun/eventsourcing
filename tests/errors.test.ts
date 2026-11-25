@@ -1,9 +1,19 @@
 import { describe, expect, it } from "vitest";
 import {
+  AggregateNotFoundError,
+  AggregateTopicError,
+  ConcurrencyError,
   ConfigurationError,
+  DeserializationError,
   DomainInvariantError,
   EventSourcingError,
+  EventValidationError,
   IllegalStateError,
+  OriginatorIdError,
+  OriginatorVersionError,
+  RunnerLockError,
+  TopicNotFoundError,
+  UpcastError,
   WaitTimeoutError,
   isDomainError,
 } from "../src/domain/errors.js";
@@ -21,6 +31,17 @@ describe("error taxonomy", () => {
     expect(new IllegalStateError("x").code).toBe("ILLEGAL_STATE");
     expect(new WaitTimeoutError("x", 10, 5).code).toBe("WAIT_TIMEOUT");
     expect(new DomainInvariantError("x").code).toBe("DOMAIN_INVARIANT_VIOLATION");
+    expect(new AggregateNotFoundError("x").code).toBe("AGGREGATE_NOT_FOUND");
+    expect(new AggregateTopicError("x").code).toBe("AGGREGATE_TOPIC");
+    expect(new ConcurrencyError("x", 1).code).toBe("CONCURRENCY_CONFLICT");
+    expect(new DeserializationError("x").code).toBe("DESERIALIZATION_FAILED");
+    expect(new EventValidationError("x", "write").code).toBe("EVENT_VALIDATION_FAILED");
+    expect(new OriginatorIdError("a", "b").code).toBe("ORIGINATOR_ID_MISMATCH");
+    expect(new OriginatorVersionError(1, 2).code).toBe("ORIGINATOR_VERSION_MISMATCH");
+    expect(new RunnerLockError("x").code).toBe("RUNNER_LOCK");
+    expect(new TopicNotFoundError("x").code).toBe("TOPIC_NOT_FOUND");
+    expect(new UpcastError("x", 1, 2).code).toBe("MISSING_UPCASTER");
+    expect(new EventSourcingError("x").code).toBe("EVENT_SOURCING_ERROR");
   });
 
   it("exposes the timeout target and the reached position", () => {

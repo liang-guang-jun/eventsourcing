@@ -5,14 +5,22 @@ import { aggregateTopicOf } from "./metadata.js";
  * A map of aggregate topic -> constructor.
  *
  * Each application owns one instance, so two bounded contexts can reuse a topic name without
- * silently hijacking each other's hydration. A process-wide map still exists as a fallback for
- * code that resolves a constructor from a bare stream id, but it is never required.
+ * silently hijacking each other's hydration. The process-wide registry is an explicit opt-in
+ * (`registerAggregate`) for tooling and tests; decoration no longer writes to it, so importing
+ * a module has no registry side effect.
  */
 export class AggregateRegistry {
   private readonly byTopic = new Map<string, AggregateConstructor<any, any>>();
 
   register(ctor: AggregateConstructor<any, any>): this {
-    this.byTopic.set(aggregateTopicOf(ctor), ctor);
+    const topic = aggregateTopicOf(ctor);
+    const existing = this.byTopic.get(topic);
+    if (existing !== undefined && existing !== ctor) {
+      throw new TypeError(
+        `Aggregate topic "${topic}" is already registered to a different constructor`,
+      );
+    }
+    this.byTopic.set(topic, ctor);
     return this;
   }
 

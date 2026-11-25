@@ -66,6 +66,7 @@ export class SingleThreadedRunner {
       for (const node of this.system.nodes) {
         this.apps.set(node, await this.resolve(node));
       }
+      this.assertUniqueNames();
 
       for (const edge of this.system.edges) {
         const leader = this.resolveApp(edge.leader);
@@ -150,6 +151,41 @@ export class SingleThreadedRunner {
       );
     }
     return runner;
+  }
+
+  /**
+   * Application names identify leaders, and tracking names identify persisted positions. Two
+   * nodes sharing either would silently share state, so fail at startup instead.
+   */
+  private assertUniqueNames(): void {
+    const appNames = new Map<string, SystemNode>();
+    for (const [node, app] of this.apps) {
+      const previous = appNames.get(app.name);
+      if (previous !== undefined && previous !== node) {
+        throw new ConfigurationError(`Duplicate application name "${app.name}" in the system`);
+      }
+      appNames.set(app.name, node);
+    }
+
+    const trackingNames = new Map<string, string>();
+    const claim = (name: string, owner: string): void => {
+      const existing = trackingNames.get(name);
+      if (existing !== undefined) {
+        throw new ConfigurationError(
+          `Tracking position "${name}" is shared by ${existing} and ${owner}`,
+        );
+      }
+      trackingNames.set(name, owner);
+    };
+
+    for (const edge of this.system.edges) {
+      const follower = this.resolveApp(edge.follower) as Follower;
+      const leader = this.resolveApp(edge.leader);
+      claim(follower.trackingName(leader.name), `${follower.name}:${leader.name}`);
+    }
+    for (const spec of this.system.projections) {
+      claim(spec.projection.name, `projection "${spec.projection.name}"`);
+    }
   }
 
   private async startProjection(spec: SystemProjection): Promise<ProjectionRunner> {

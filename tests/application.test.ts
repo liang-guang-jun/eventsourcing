@@ -299,7 +299,7 @@ describe("ProcessApplication", () => {
         caught = error;
       },
     });
-    follower.follow({ name: leader.name, log: leader.notificationLog });
+    follower.follow({ name: leader.name, log: leader.notificationLog, mapper: leader.mapper });
     leader.lead(follower);
 
     const account = Account.open("account-1", "Alice");

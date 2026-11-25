@@ -147,6 +147,75 @@ describe("System with instances", () => {
     expect(() => new System({ pipes: [[Source], [source]] })).toThrow(/both as a class/i);
   });
 
+  it("rejects duplicate application names", async () => {
+    const leader = new Source({
+      name: "Same",
+      persistence: new MemoryPersistence(),
+      topics: topics(),
+    });
+    const follower = new Sink({
+      name: "Same",
+      persistence: new MemoryPersistence(),
+      topics: topics(),
+    });
+    const runner = new SingleThreadedRunner(new System({ pipes: [[leader, follower]] }), {});
+
+    await expect(runner.start()).rejects.toThrow(/Duplicate application name/);
+  });
+
+  it("rejects duplicate projection names", async () => {
+    const source = new Source({
+      name: "Source",
+      persistence: new MemoryPersistence(),
+      topics: topics(),
+    });
+    const first = new Recorder({ name: "Same" });
+    const second = new Recorder({ name: "Same" });
+    const runner = new SingleThreadedRunner(
+      new System({
+        pipes: [[source]],
+        projections: [
+          { projection: first, source },
+          { projection: second, source },
+        ],
+      }),
+      {},
+    );
+
+    await expect(runner.start()).rejects.toThrow(/Tracking position "Same"/);
+  });
+
+  it("rejects followers that would share a tracking position", async () => {
+    const source = new Source({
+      name: "Source",
+      persistence: new MemoryPersistence(),
+      topics: topics(),
+    });
+    const first = new Sink({
+      name: "First",
+      persistence: new MemoryPersistence(),
+      topics: topics(),
+      trackingNameFor: () => "shared",
+    });
+    const second = new Sink({
+      name: "Second",
+      persistence: new MemoryPersistence(),
+      topics: topics(),
+      trackingNameFor: () => "shared",
+    });
+    const runner = new SingleThreadedRunner(
+      new System({
+        pipes: [
+          [source, first],
+          [source, second],
+        ],
+      }),
+      {},
+    );
+
+    await expect(runner.start()).rejects.toThrow(/Tracking position "shared"/);
+  });
+
   it("starts and exposes a projection declared in the system", async () => {
     const source = new Source({
       name: "Source",

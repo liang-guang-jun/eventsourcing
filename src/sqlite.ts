@@ -54,7 +54,15 @@ class SqliteTx implements Tx {
   constructor(
     readonly db: Kysely<any>,
     private readonly tables: Tables,
+    private readonly persistence: SqlitePersistence,
   ) {}
+
+  append(
+    events: readonly StoredEvent[],
+    options?: AppendOptions,
+  ): Promise<{ notificationIds: number[]; tracking: TrackingResult }> {
+    return this.persistence.appendIn(this.db, events, options);
+  }
 
   async recordTracking(tracking: Tracking): Promise<boolean> {
     const result = await sql<{ notification_id: number }>`
@@ -128,36 +136,7 @@ export class SqlitePersistence implements Persistence {
   ): Promise<{ notificationIds: number[]; tracking: TrackingResult }> {
     try {
       return await this.writeMutex.run(() =>
-        this.db.transaction().execute(async (trx) => {
-          // A retried commit returns the first attempt's rows instead of appending again.
-          if (options?.commitId !== undefined) {
-            const replay = await readCommit(trx, this.tables.commits, options.commitId);
-            if (replay !== undefined) {
-              return {
-                notificationIds: replay,
-                tracking: options.tracking ? "recorded" : "not-applicable",
-              };
-            }
-          }
-
-          if (options?.tracking) {
-            const advanced = await this.recordTracking(trx, options.tracking);
-            if (!advanced) {
-              return { notificationIds: [], tracking: "already-processed" };
-            }
-          }
-
-          const notificationIds = await this.insertEvents(trx, events);
-
-          if (options?.commitId !== undefined) {
-            await writeCommit(trx, this.tables.commits, options.commitId, notificationIds);
-          }
-
-          return {
-            notificationIds,
-            tracking: options?.tracking ? "recorded" : "not-applicable",
-          };
-        }),
+        this.db.transaction().execute((trx) => this.appendIn(trx, events, options)),
       );
     } catch (error) {
       if (isSqliteUniqueViolation(error)) {
@@ -177,6 +156,42 @@ export class SqlitePersistence implements Persistence {
       }
       throw error;
     }
+  }
+
+  /** Appends inside an existing transaction. Used by `Tx.append` and by `append`. */
+  async appendIn(
+    db: Kysely<any>,
+    events: readonly StoredEvent[],
+    options?: AppendOptions,
+  ): Promise<{ notificationIds: number[]; tracking: TrackingResult }> {
+    // A retried commit returns the first attempt's rows instead of appending again.
+    if (options?.commitId !== undefined) {
+      const replay = await readCommit(db, this.tables.commits, options.commitId);
+      if (replay !== undefined) {
+        return {
+          notificationIds: replay,
+          tracking: options.tracking ? "recorded" : "not-applicable",
+        };
+      }
+    }
+
+    if (options?.tracking) {
+      const advanced = await this.recordTracking(db, options.tracking);
+      if (!advanced) {
+        return { notificationIds: [], tracking: "already-processed" };
+      }
+    }
+
+    const notificationIds = await this.insertEvents(db, events);
+
+    if (options?.commitId !== undefined) {
+      await writeCommit(db, this.tables.commits, options.commitId, notificationIds);
+    }
+
+    return {
+      notificationIds,
+      tracking: options?.tracking ? "recorded" : "not-applicable",
+    };
   }
 
   /** Single-writer SQLite: a multi-row statement allocates rowids in input order. */
@@ -400,7 +415,7 @@ export class SqlitePersistence implements Persistence {
 
   async transaction<T>(fn: (tx: Tx) => Promise<T>): Promise<T> {
     return this.writeMutex.run(() =>
-      this.db.transaction().execute((trx) => fn(new SqliteTx(trx, this.tables))),
+      this.db.transaction().execute((trx) => fn(new SqliteTx(trx, this.tables, this))),
     );
   }
 

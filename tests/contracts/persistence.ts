@@ -214,6 +214,25 @@ export function runPersistenceContract(name: string, options: PersistenceContrac
       expect(decode(snapshots[1]!)).toBe("third");
     });
 
+    it("appends events inside an existing transaction", async () => {
+      const result = await persistence.transaction((tx) => tx.append([event("tx", 1)]));
+
+      expect(result.notificationIds).toHaveLength(1);
+      expect((await persistence.read("tx")).map((item) => item.originatorVersion)).toEqual([1]);
+    });
+
+    it("rolls back events appended in a failed transaction", async () => {
+      await expect(
+        persistence.transaction(async (tx) => {
+          await tx.append([event("tx", 1)]);
+          throw new Error("boom");
+        }),
+      ).rejects.toThrow("boom");
+
+      expect(await persistence.read("tx")).toEqual([]);
+      expect(await persistence.maxNotificationId()).toBe(0);
+    });
+
     it("commits tracking inside a transaction", async () => {
       const first = await persistence.append([event("a", 1)]);
       const advanced = await persistence.transaction(async (tx) =>

@@ -1,5 +1,4 @@
 import type { AggregateConstructor } from "./aggregate.js";
-import { registerAggregate } from "./aggregate-registry.js";
 import {
   EVENT_COMMAND,
   getAggregateMetadata,
@@ -86,7 +85,6 @@ export function prepareAggregate(ctor: AggregateConstructor<any, any>): Aggregat
   };
 
   setAggregateMetadata(ctor, metadata);
-  registerAggregate(ctor);
   return metadata;
 }
 

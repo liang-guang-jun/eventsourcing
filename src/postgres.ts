@@ -74,6 +74,13 @@ class PostgresTx implements Tx {
   recordTracking(tracking: Tracking): Promise<boolean> {
     return this.persistence.recordTrackingIn(this.db, tracking);
   }
+
+  append(
+    events: readonly StoredEvent[],
+    options?: AppendOptions,
+  ): Promise<{ notificationIds: number[]; tracking: TrackingResult }> {
+    return this.persistence.appendIn(this.db, events, options);
+  }
 }
 
 export class PostgresPersistence implements Persistence {
@@ -143,48 +150,7 @@ export class PostgresPersistence implements Persistence {
     options?: AppendOptions,
   ): Promise<{ notificationIds: number[]; tracking: TrackingResult }> {
     try {
-      return await this.db.transaction().execute(async (trx) => {
-        if (this.advisoryLock) {
-          if (this.lockTimeoutMs > 0) {
-            await sql`
-              SELECT set_config('lock_timeout', ${`${Math.floor(this.lockTimeoutMs)}ms`}, true)
-            `.execute(trx);
-          }
-          const lockKey = `eventsourcing:${this.schema ?? "public"}.${this.tables.events}`;
-          await sql`
-            SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))
-          `.execute(trx);
-        }
-
-        // A retried commit returns the first attempt's rows instead of appending again.
-        if (options?.commitId !== undefined) {
-          const replay = await readCommit(trx, this.tables.commits, options.commitId);
-          if (replay !== undefined) {
-            return {
-              notificationIds: replay,
-              tracking: options.tracking ? "recorded" : "not-applicable",
-            };
-          }
-        }
-
-        if (options?.tracking) {
-          const advanced = await this.recordTrackingIn(trx, options.tracking);
-          if (!advanced) {
-            return { notificationIds: [], tracking: "already-processed" };
-          }
-        }
-
-        const notificationIds = await this.insertEvents(trx, events);
-
-        if (options?.commitId !== undefined) {
-          await writeCommit(trx, this.tables.commits, options.commitId, notificationIds);
-        }
-
-        return {
-          notificationIds,
-          tracking: options?.tracking ? "recorded" : "not-applicable",
-        };
-      });
+      return await this.db.transaction().execute((trx) => this.appendIn(trx, events, options));
     } catch (error) {
       if (isPostgresUniqueViolation(error)) {
         // A concurrent retry may have written the same commit first: return its rows.
@@ -204,6 +170,54 @@ export class PostgresPersistence implements Persistence {
       }
       throw error;
     }
+  }
+
+  /** Appends inside an existing transaction. Used by `Tx.append` and by `append`. */
+  async appendIn(
+    db: Kysely<any>,
+    events: readonly StoredEvent[],
+    options?: AppendOptions,
+  ): Promise<{ notificationIds: number[]; tracking: TrackingResult }> {
+    if (this.advisoryLock) {
+      if (this.lockTimeoutMs > 0) {
+        await sql`
+          SELECT set_config('lock_timeout', ${`${Math.floor(this.lockTimeoutMs)}ms`}, true)
+        `.execute(db);
+      }
+      const lockKey = `eventsourcing:${this.schema ?? "public"}.${this.tables.events}`;
+      await sql`
+        SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))
+      `.execute(db);
+    }
+
+    // A retried commit returns the first attempt's rows instead of appending again.
+    if (options?.commitId !== undefined) {
+      const replay = await readCommit(db, this.tables.commits, options.commitId);
+      if (replay !== undefined) {
+        return {
+          notificationIds: replay,
+          tracking: options.tracking ? "recorded" : "not-applicable",
+        };
+      }
+    }
+
+    if (options?.tracking) {
+      const advanced = await this.recordTrackingIn(db, options.tracking);
+      if (!advanced) {
+        return { notificationIds: [], tracking: "already-processed" };
+      }
+    }
+
+    const notificationIds = await this.insertEvents(db, events);
+
+    if (options?.commitId !== undefined) {
+      await writeCommit(db, this.tables.commits, options.commitId, notificationIds);
+    }
+
+    return {
+      notificationIds,
+      tracking: options?.tracking ? "recorded" : "not-applicable",
+    };
   }
 
   /**

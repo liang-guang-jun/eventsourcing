@@ -8,7 +8,7 @@ import { ProcessingContextImpl, type ProcessingContext } from "../application/pr
 import type { Mapper } from "../persistence/mapper.js";
 import type { Recording, Tracking } from "../persistence/types.js";
 import { AsyncMutex } from "../util/async-mutex.js";
-import { delay } from "../util/delay.js";
+import { WaiterSet } from "../util/waiters.js";
 import type { RecordingEvent } from "./types.js";
 
 export interface FollowerOptions extends ApplicationOptions {
@@ -37,7 +37,8 @@ export abstract class Follower extends Application {
   readonly batchSize: number;
 
   private readonly readers = new Map<string, ReaderLink>();
-  private readonly inbox: RecordingEvent[] = [];
+  private readonly pendingLeaders = new Set<string>();
+  private readonly waiters = new WaiterSet();
   private readonly processingLock = new AsyncMutex();
   private readonly trackingNameFor: (leaderName: string) => string;
   private readonly inPolicy = new AsyncLocalStorage<true>();
@@ -87,10 +88,12 @@ export abstract class Follower extends Application {
       if (current >= notificationId) {
         return;
       }
-      if (Date.now() - startedAt > timeoutMs) {
+      const remaining = timeoutMs - (Date.now() - startedAt);
+      if (remaining <= 0) {
         throw new WaitTimeoutError(trackingName, notificationId, current);
       }
-      await delay(this.pollIntervalMs());
+      // `processEvent` wakes us after a commit; the timeout catches another process.
+      await this.waiters.wait(Math.min(250, remaining));
     }
   }
 
@@ -108,11 +111,6 @@ export abstract class Follower extends Application {
     throw new ConfigurationError(
       `Application "${this.name}" follows ${names.length} leaders; pass \`leaderName\` to waitFor()`,
     );
-  }
-
-  /** Delay between tracking polls. Followers drain in-process, so this is short. */
-  private pollIntervalMs(): number {
-    return 10;
   }
 
   async pullAndProcess(
@@ -156,7 +154,9 @@ export abstract class Follower extends Application {
   }
 
   receiveRecordingEvent(event: RecordingEvent): void {
-    this.inbox.push(event);
+    // Coalesce to a dirty leader: always re-read from the persisted tracking position, so a
+    // slow follower cannot grow an unbounded in-memory inbox and missed events are pulled too.
+    this.pendingLeaders.add(event.leaderName);
     this.scheduleDrain();
   }
 
@@ -190,13 +190,38 @@ export abstract class Follower extends Application {
 
       this.assertSnapshotConfiguration([...context.aggregates.values()]);
 
-      const result = await this.record(context.drainEvents(), { tracking });
-      if (result.tracking === "already-processed") {
+      const domainEvents = context.drainEvents();
+      const storedEvents = await Promise.all(
+        domainEvents.map((domainEvent) => this.mapper.toStoredEvent(domainEvent)),
+      );
+
+      const outcome = await this.persistence.transaction(async (tx) => {
+        const appendResult = await tx.append(storedEvents, { tracking });
+        if (appendResult.tracking === "already-processed") {
+          return { alreadyProcessed: true, recordings: [] as Recording[] };
+        }
+        if (appendResult.notificationIds.length !== storedEvents.length) {
+          throw new IllegalStateError(
+            `Recorder returned ${appendResult.notificationIds.length} notification ids for ${storedEvents.length} events`,
+          );
+        }
+        // Read-model rows / outbox writes registered by the policy commit with the events and
+        // the tracking position, or roll back together.
+        await context.runHooks(tx);
+        const recordings = domainEvents.map((domainEvent, index) => ({
+          domainEvent,
+          notification: { ...storedEvents[index]!, id: appendResult.notificationIds[index]! },
+        }));
+        return { alreadyProcessed: false, recordings };
+      });
+
+      this.waiters.notify();
+      if (outcome.alreadyProcessed) {
         return;
       }
 
       await this.takeSnapshots([...context.aggregates.values()]);
-      await this.publish(result.recordings);
+      await this.publish(outcome.recordings);
     });
   }
 
@@ -210,58 +235,20 @@ export abstract class Follower extends Application {
 
   private async drainInbox(): Promise<void> {
     try {
-      while (this.inbox.length > 0) {
-        const event = this.inbox.shift()!;
+      while (this.pendingLeaders.size > 0) {
+        const [leaderName] = this.pendingLeaders;
+        this.pendingLeaders.delete(leaderName!);
         try {
-          await this.handleRecordingEvent(event);
+          await this.pullAndProcess(leaderName!);
         } catch (error) {
           this.onError?.(error);
         }
       }
     } finally {
       this.draining = false;
-      if (this.inbox.length > 0) {
+      if (this.pendingLeaders.size > 0) {
         this.scheduleDrain();
       }
-    }
-  }
-
-  private async handleRecordingEvent(event: RecordingEvent): Promise<void> {
-    const link = this.readers.get(event.leaderName);
-    if (!link) {
-      return;
-    }
-
-    const trackingName = this.trackingName(event.leaderName);
-    let lastSeen = (await this.persistence.maxTrackingId(trackingName)) ?? 0;
-
-    // The first pushed id is a conservative boundary: if the follower is behind it, pull the
-    // range it missed before processing the push. Gaps in the sequence just read as empty.
-    const firstNewId = event.recordings[0]?.notification.id;
-    if (firstNewId !== undefined && firstNewId - 1 > lastSeen) {
-      await this.pullAndProcess(event.leaderName, {
-        start: lastSeen + 1,
-        stop: firstNewId - 1,
-      });
-      lastSeen = (await this.persistence.maxTrackingId(trackingName)) ?? 0;
-    }
-
-    for (const recording of event.recordings) {
-      if (recording.notification.id <= lastSeen) {
-        continue;
-      }
-      if (
-        this.followTopics !== undefined &&
-        !this.followTopics.includes(recording.notification.topic)
-      ) {
-        continue;
-      }
-
-      await this.processEvent(recording.domainEvent, {
-        applicationName: trackingName,
-        notificationId: recording.notification.id,
-      });
-      lastSeen = recording.notification.id;
     }
   }
 }

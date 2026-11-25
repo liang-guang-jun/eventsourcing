@@ -199,7 +199,10 @@ Rules and behavior:
 - `@aggregate({ created: "register" })` makes `Dog.create(data, { id })` invoke that method.
   The created method must trigger exactly one event.
 - The first event of every stream stores `meta.originatorTopic`, so `repository.get(id)` /
-  `getById(id)` can resolve the aggregate class. `get(AggregateClass, id)` always works.
+  `getById(id)` can resolve the aggregate class **when it is listed in
+  `ApplicationOptions.aggregates`**. `get(AggregateClass, id)` always works.
+- Decoration does not write to a process-wide registry. `registerAggregate` exists as an
+  explicit opt-in for tooling and tests.
 - `initialVersion` and `createId` are options on `@aggregate`.
 - A subclass static method named `create` shadows `Aggregate.create`; rename custom factories
   or call the base static method explicitly.
@@ -265,6 +268,10 @@ const notifications = await app.notificationLog.select({ limit: 50 });
 `save()` writes all pending events from all supplied aggregates in one
 transaction. Snapshots are taken after the events commit.
 
+Replay is streamed: `EventStore.get()` pages by `originator_version` and `Repository.load()`
+applies events as they arrive, so a long stream does not have to fit in memory. `append()`
+batches writes, and `appendSnapshots()` batches upserts.
+
 ### Process applications
 
 ```ts
@@ -276,9 +283,20 @@ class Audit extends ProcessApplication {
     // Load or create your own aggregate, collect it, and the library writes
     // its events and the tracking position in one transaction.
     context.collect(auditLog);
+
+    // Read-model rows or an outbox commit in that same transaction. Keep this DB-only:
+    // it runs while the transaction is open, after the policy has finished I/O.
+    context.atomically(async (tx) => {
+      await sql`INSERT INTO audit_index (account_id) VALUES (${event.meta.originatorId})`.execute(
+        tx.db!,
+      );
+    });
   }
 }
 ```
+
+`context.atomically()` hooks are ordered and run after the output events are appended. If a
+hook throws, the tracking position, output events, and hook writes all roll back together.
 
 `Follower` consumes another application's notification log. `ProcessApplication`
 is a `Follower` that also notifies downstream applications. `System` wires a DAG
@@ -312,8 +330,13 @@ await audit.waitFor(notificationId, { timeoutMs: 5_000 });
 await runner2.getProjection(balances).waitFor(notificationId, 5_000);
 ```
 
-Leaders notify followers in-process after commit; polling is the fallback for
-restart recovery and missed notifications.
+Leaders notify followers in-process after commit; a notification coalesces to “this leader
+has new data” and the follower re-reads from its persisted tracking position, so a slow
+follower cannot grow an unbounded inbox and missed ranges are pulled too. Polling is the
+fallback for restart recovery and cross-process progress.
+
+At startup the runner rejects duplicate application names, projection names, and tracking
+positions: those values are persisted keys, so sharing one silently merges two consumers.
 
 ### Projections
 
@@ -435,7 +458,8 @@ await app.saveWithOptions([account], { commitId: requestId }); // idempotent com
 | `saveWithOptions(..., { commitId })` | A retried request returns the original rows instead of appending duplicates. |
 | `persistence: Persistence<TSchema>`  | Read-model queries need no `as Kysely<...>` cast.                            |
 
-Errors are typed, so a transport layer can map them without matching strings:
+Errors are typed and every framework error exposes a stable `.code`, so a transport layer can
+map them without matching strings:
 
 | Error                                      | Meaning                               | Typical status |
 | ------------------------------------------ | ------------------------------------- | -------------- |

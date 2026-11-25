@@ -90,7 +90,7 @@ describe("Follower.waitFor", () => {
       aggregates: [Mirror],
       followTopics: [Raised.topic],
     });
-    follower.follow({ name: leader.name, log: leader.notificationLog });
+    follower.follow({ name: leader.name, log: leader.notificationLog, mapper: leader.mapper });
     leader.lead(follower);
 
     const source = Source.raise("source-1", 5);
@@ -159,7 +159,7 @@ describe("Follower.waitFor", () => {
       topics: new TopicRegistry([Raised]),
       followTopics: [Raised.topic],
     });
-    follower.follow({ name: leader.name, log: leader.notificationLog });
+    follower.follow({ name: leader.name, log: leader.notificationLog, mapper: leader.mapper });
     leader.lead(follower);
 
     // Write without publishing: the follower never hears about notification 1.
