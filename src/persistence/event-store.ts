@@ -14,6 +14,9 @@ export interface PutResult {
   readonly tracking: TrackingResult;
 }
 
+/** How many events to fetch per round trip when replaying a stream. */
+const REPLAY_PAGE_SIZE = 500;
+
 export class EventStore {
   constructor(
     readonly mapper: Mapper,
@@ -44,10 +47,51 @@ export class EventStore {
     return { recordings, tracking: result.tracking };
   }
 
-  async *get(streamId: string, options?: ReadOptions): AsyncIterable<DomainEvent> {
-    const storedEvents = await this.persistence.read(streamId, options);
-    for (const storedEvent of storedEvents) {
-      yield await this.mapper.toDomainEvent(storedEvent);
+  /**
+   * Replays a stream lazily.
+   *
+   * Ascending reads are paged by `originator_version`, so a long stream never has to fit in
+   * memory. Descending reads keep the single-query behaviour because `ReadOptions` only
+   * supports a lower bound (`gt`), not an upper one for paging backwards.
+   */
+  async *get(streamId: string, options: ReadOptions = {}): AsyncIterable<DomainEvent> {
+    if (options.desc) {
+      const storedEvents = await this.persistence.read(streamId, options);
+      for (const storedEvent of storedEvents) {
+        yield await this.mapper.toDomainEvent(storedEvent);
+      }
+      return;
+    }
+
+    const limit = options.limit;
+    let yielded = 0;
+    let gt = options.gt;
+
+    while (limit === undefined || yielded < limit) {
+      const pageLimit =
+        limit === undefined ? REPLAY_PAGE_SIZE : Math.min(REPLAY_PAGE_SIZE, limit - yielded);
+      if (pageLimit <= 0) {
+        return;
+      }
+
+      const storedEvents = await this.persistence.read(streamId, {
+        ...options,
+        ...(gt !== undefined ? { gt } : {}),
+        limit: pageLimit,
+      });
+      if (storedEvents.length === 0) {
+        return;
+      }
+
+      for (const storedEvent of storedEvents) {
+        yield await this.mapper.toDomainEvent(storedEvent);
+        yielded += 1;
+      }
+
+      if (storedEvents.length < pageLimit) {
+        return;
+      }
+      gt = storedEvents[storedEvents.length - 1]!.originatorVersion;
     }
   }
 }

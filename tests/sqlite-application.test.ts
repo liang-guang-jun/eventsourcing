@@ -3,7 +3,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { Application } from "../src/application/application.js";
-import { Aggregate } from "../src/domain/aggregate.js";
 import { AggregateState } from "../src/domain/aggregate-state.js";
 import { SnapshotAggregate } from "../src/domain/snapshot-aggregate.js";
 import { on } from "../src/domain/handlers.js";

@@ -9,7 +9,6 @@ import {
 } from "../domain/errors.js";
 import { aggregateTopicOf } from "../domain/metadata.js";
 import { isSnapshotAggregate } from "../domain/snapshot-aggregate.js";
-import type { DomainEvent } from "../domain/types.js";
 import { EventStore } from "../persistence/event-store.js";
 import type { Mapper } from "../persistence/mapper.js";
 import type { Persistence, ReadOptions } from "../persistence/types.js";
@@ -127,35 +126,32 @@ export class Repository {
       gt = snapshot.version;
     }
 
-    const events: DomainEvent[] = [];
     const readOptions: ReadOptions = {
       ...(gt !== undefined ? { gt } : {}),
       ...(targetVersion !== undefined ? { lte: targetVersion } : {}),
     };
+
+    // Stream the events straight into the aggregate: no intermediate array of the whole stream.
+    const loaded = aggregate ?? new ctor(streamId as any);
+    let seen = 0;
+
     for await (const event of this.events.get(streamId, readOptions)) {
-      events.push(event);
+      if (seen === 0 && gt === undefined) {
+        const streamTopic = event.meta.originatorTopic;
+        if (streamTopic !== undefined && streamTopic !== expectedTopic) {
+          throw new AggregateTopicError(streamId, expectedTopic, streamTopic);
+        }
+      }
+      loaded.apply(event);
+      seen += 1;
     }
 
-    if (!aggregate) {
-      if (events.length === 0) {
-        throw new AggregateNotFoundError(streamId, targetVersion);
-      }
-      const streamTopic = events[0]!.meta.originatorTopic;
-      if (streamTopic !== undefined && streamTopic !== expectedTopic) {
-        throw new AggregateTopicError(streamId, expectedTopic, streamTopic);
-      }
-      const rehydrated = new ctor(streamId as any);
-      for (const event of events) {
-        rehydrated.apply(event);
-      }
-      rehydrated.clearPending();
-      return rehydrated;
+    if (seen === 0 && aggregate === undefined) {
+      throw new AggregateNotFoundError(streamId, targetVersion);
     }
 
-    for (const event of events) {
-      aggregate.apply(event);
-    }
-    return aggregate;
+    loaded.clearPending();
+    return loaded;
   }
 
   private async resolveById(

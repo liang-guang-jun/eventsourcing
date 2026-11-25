@@ -246,14 +246,26 @@ export class SqlitePersistence implements Persistence {
       seen.add(key);
     }
 
+    const maxByStream = new Map<string, number | null>();
     for (const event of events) {
+      if (maxByStream.has(event.originatorId)) {
+        continue;
+      }
       const result = await sql<{ version: number | null }>`
         SELECT MAX(originator_version) AS version
         FROM ${sql.id(this.tables.events)}
         WHERE originator_id = ${event.originatorId}
       `.execute(this.db);
       const version = result.rows[0]?.version;
-      if (version !== null && version !== undefined && Number(version) >= event.originatorVersion) {
+      maxByStream.set(
+        event.originatorId,
+        version !== null && version !== undefined ? Number(version) : null,
+      );
+    }
+
+    for (const event of events) {
+      const max = maxByStream.get(event.originatorId);
+      if (max !== null && max !== undefined && max >= event.originatorVersion) {
         return event;
       }
     }
@@ -337,18 +349,25 @@ export class SqlitePersistence implements Persistence {
     if (events.length === 0) {
       return;
     }
+    const unique = new Map<string, StoredEvent>();
+    for (const event of events) {
+      unique.set(`${event.originatorId}:${event.originatorVersion}`, event);
+    }
+
     await this.writeMutex.run(() =>
       this.db.transaction().execute(async (trx) => {
-        for (const event of events) {
+        for (const batch of chunk([...unique.values()], 100)) {
+          const values = sql.join(
+            batch.map(
+              (event) =>
+                sql`(${event.originatorId}, ${event.originatorVersion}, ${event.topic}, ${event.state})`,
+            ),
+            sql`, `,
+          );
           await sql`
             INSERT INTO ${sql.id(this.tables.snapshots)}
               (originator_id, originator_version, topic, state)
-            VALUES (
-              ${event.originatorId},
-              ${event.originatorVersion},
-              ${event.topic},
-              ${event.state}
-            )
+            VALUES ${values}
             ON CONFLICT (originator_id, originator_version) DO UPDATE
             SET topic = excluded.topic, state = excluded.state
           `.execute(trx);

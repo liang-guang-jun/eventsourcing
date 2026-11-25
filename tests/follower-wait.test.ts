@@ -7,6 +7,7 @@ import { on } from "../src/domain/handlers.js";
 import { defineEvent, type DomainEvent } from "../src/domain/types.js";
 import { MemoryPersistence } from "../src/persistence/memory.js";
 import { ProcessApplication } from "../src/system/process-application.js";
+import { TopicRegistry } from "../src/domain/topic-registry.js";
 
 const Raised = defineEvent<{ amount: number }>("follower.Raised");
 const Seen = defineEvent<{ amount: number }>("follower.Seen");
@@ -53,6 +54,15 @@ class Mirror extends Aggregate {
   @on(Seen)
   private whenSeen(event: DomainEvent<{ amount: number }>): void {
     this.total += event.data.amount;
+  }
+}
+
+class Collector extends ProcessApplication {
+  readonly seen: number[] = [];
+
+  @on(Raised)
+  whenRaised(event: DomainEvent<{ amount: number }>): void {
+    this.seen.push(event.data.amount);
   }
 }
 
@@ -135,5 +145,39 @@ describe("Follower.waitFor", () => {
     await expect(follower.waitFor(5, { timeoutMs: 20, leaderName: "Missing" })).rejects.toThrow(
       /Missing/,
     );
+  });
+
+  it("gap-fills missed notifications before processing the pushed batch", async () => {
+    const leader = new Application({
+      name: "Source",
+      persistence: new MemoryPersistence(),
+      topics: new TopicRegistry([Raised]),
+    });
+    const follower = new Collector({
+      name: "Collector",
+      persistence: new MemoryPersistence(),
+      topics: new TopicRegistry([Raised]),
+      followTopics: [Raised.topic],
+    });
+    follower.follow({ name: leader.name, log: leader.notificationLog });
+    leader.lead(follower);
+
+    // Write without publishing: the follower never hears about notification 1.
+    await leader.record([
+      new Raised(
+        { originatorId: "source-1", originatorVersion: 1, timestamp: new Date() },
+        { amount: 5 },
+      ),
+    ]);
+    // This save pushes notification 2; the follower must pull 1 first.
+    await leader.saveEvents([
+      new Raised(
+        { originatorId: "source-1", originatorVersion: 2, timestamp: new Date() },
+        { amount: 7 },
+      ),
+    ]);
+
+    await follower.waitFor(2, { timeoutMs: 3_000 });
+    expect(follower.seen).toEqual([5, 7]);
   });
 });

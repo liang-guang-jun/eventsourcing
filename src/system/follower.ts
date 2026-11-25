@@ -190,14 +190,13 @@ export abstract class Follower extends Application {
 
       this.assertSnapshotConfiguration([...context.aggregates.values()]);
 
-      const previousMax = await this.previousMaxNotificationId();
       const result = await this.record(context.drainEvents(), { tracking });
       if (result.tracking === "already-processed") {
         return;
       }
 
       await this.takeSnapshots([...context.aggregates.values()]);
-      await this.publish(result.recordings, previousMax);
+      await this.publish(result.recordings);
     });
   }
 
@@ -236,15 +235,15 @@ export abstract class Follower extends Application {
     const trackingName = this.trackingName(event.leaderName);
     let lastSeen = (await this.persistence.maxTrackingId(trackingName)) ?? 0;
 
-    if (event.previousMaxNotificationId > lastSeen) {
-      const firstNewId = event.recordings[0]?.notification.id;
-      if (firstNewId !== undefined && firstNewId - 1 > lastSeen) {
-        await this.pullAndProcess(event.leaderName, {
-          start: lastSeen + 1,
-          stop: firstNewId - 1,
-        });
-        lastSeen = (await this.persistence.maxTrackingId(trackingName)) ?? 0;
-      }
+    // The first pushed id is a conservative boundary: if the follower is behind it, pull the
+    // range it missed before processing the push. Gaps in the sequence just read as empty.
+    const firstNewId = event.recordings[0]?.notification.id;
+    if (firstNewId !== undefined && firstNewId - 1 > lastSeen) {
+      await this.pullAndProcess(event.leaderName, {
+        start: lastSeen + 1,
+        stop: firstNewId - 1,
+      });
+      lastSeen = (await this.persistence.maxTrackingId(trackingName)) ?? 0;
     }
 
     for (const recording of event.recordings) {

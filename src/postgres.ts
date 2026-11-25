@@ -278,14 +278,26 @@ export class PostgresPersistence implements Persistence {
       seen.add(key);
     }
 
+    const maxByStream = new Map<string, number | null>();
     for (const event of events) {
+      if (maxByStream.has(event.originatorId)) {
+        continue;
+      }
       const result = await sql<{ version: string | number | null }>`
         SELECT MAX(originator_version) AS version
         FROM ${this.tableId(this.tables.events)}
         WHERE originator_id = ${event.originatorId}
       `.execute(this.db);
       const version = result.rows[0]?.version;
-      if (version !== null && version !== undefined && Number(version) >= event.originatorVersion) {
+      maxByStream.set(
+        event.originatorId,
+        version !== null && version !== undefined ? Number(version) : null,
+      );
+    }
+
+    for (const event of events) {
+      const max = maxByStream.get(event.originatorId);
+      if (max !== null && max !== undefined && max >= event.originatorVersion) {
         return event;
       }
     }
@@ -369,17 +381,26 @@ export class PostgresPersistence implements Persistence {
     if (events.length === 0) {
       return;
     }
+    // Last write wins, matching the per-row upsert order; dedupe keeps Postgres happy when the
+    // same (stream, version) appears twice in one statement.
+    const unique = new Map<string, StoredEvent>();
+    for (const event of events) {
+      unique.set(`${event.originatorId}:${event.originatorVersion}`, event);
+    }
+
     await this.db.transaction().execute(async (trx) => {
-      for (const event of events) {
+      for (const batch of chunk([...unique.values()], 500)) {
+        const values = sql.join(
+          batch.map(
+            (event) =>
+              sql`(${event.originatorId}, ${event.originatorVersion}, ${event.topic}, ${event.state})`,
+          ),
+          sql`, `,
+        );
         await sql`
           INSERT INTO ${this.tableId(this.tables.snapshots)}
             (originator_id, originator_version, topic, state)
-          VALUES (
-            ${event.originatorId},
-            ${event.originatorVersion},
-            ${event.topic},
-            ${event.state}
-          )
+          VALUES ${values}
           ON CONFLICT (originator_id, originator_version) DO UPDATE
           SET topic = EXCLUDED.topic, state = EXCLUDED.state
         `.execute(trx);

@@ -182,7 +182,6 @@ export class Application {
     // events durable while `save()` throws.
     this.assertSnapshotConfiguration(aggregates);
 
-    const previousMax = await this.previousMaxNotificationId();
     const result = await this.record(events, {
       ...(options.commitId !== undefined ? { commitId: options.commitId } : {}),
     });
@@ -191,7 +190,7 @@ export class Application {
       aggregate.clearPending();
     }
     await this.takeSnapshots(aggregates);
-    await this.publish(result.recordings, previousMax);
+    await this.publish(result.recordings);
     return result.recordings;
   }
 
@@ -199,9 +198,8 @@ export class Application {
     if (events.length === 0) {
       return [];
     }
-    const previousMax = await this.previousMaxNotificationId();
     const result = await this.record(events);
-    await this.publish(result.recordings, previousMax);
+    await this.publish(result.recordings);
     return result.recordings;
   }
 
@@ -294,14 +292,7 @@ export class Application {
     await this.close();
   }
 
-  protected async previousMaxNotificationId(): Promise<number> {
-    return this.followers.size > 0 ? this.persistence.maxNotificationId() : 0;
-  }
-
-  protected async publish(
-    recordings: readonly Recording[],
-    previousMaxNotificationId: number,
-  ): Promise<void> {
+  protected async publish(recordings: readonly Recording[]): Promise<void> {
     if (recordings.length === 0 || this.followers.size === 0) {
       return;
     }
@@ -309,7 +300,6 @@ export class Application {
     const event: RecordingEvent = {
       leaderName: this.name,
       recordings,
-      previousMaxNotificationId,
     };
 
     for (const follower of this.followers) {

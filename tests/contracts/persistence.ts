@@ -201,6 +201,19 @@ export function runPersistenceContract(name: string, options: PersistenceContrac
       ).toEqual([3, 1]);
     });
 
+    it("upserts a batch of snapshots with last-write-wins", async () => {
+      await persistence.appendSnapshots([
+        event("a", 1, "snapshot", "first"),
+        event("a", 1, "snapshot", "second"),
+        event("a", 2, "snapshot", "third"),
+      ]);
+
+      const snapshots = await persistence.readSnapshots("a");
+      expect(snapshots.map((item) => item.originatorVersion)).toEqual([1, 2]);
+      expect(decode(snapshots[0]!)).toBe("second");
+      expect(decode(snapshots[1]!)).toBe("third");
+    });
+
     it("commits tracking inside a transaction", async () => {
       const first = await persistence.append([event("a", 1)]);
       const advanced = await persistence.transaction(async (tx) =>

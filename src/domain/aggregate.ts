@@ -1,5 +1,5 @@
 import { prepareAggregate } from "./aggregate-decorator.js";
-import { OriginatorIdError, OriginatorVersionError } from "./errors.js";
+import { EventValidationError, OriginatorIdError, OriginatorVersionError } from "./errors.js";
 import { dispatch } from "./handlers.js";
 import { EMIT_EVENT, aggregateTopicOf } from "./metadata.js";
 import type { DomainEvent, EventType } from "./types.js";
@@ -101,6 +101,9 @@ export abstract class Aggregate<TId extends string = string> {
    * appends it to the pending list.
    */
   protected trigger<TData>(type: EventType<TData>, data: TData): void {
+    if (type.validate !== undefined && !type.validate(data)) {
+      throw new EventValidationError(type.topic, "write");
+    }
     const ctor = this.constructor as AggregateConstructor<any, any>;
     const isFirst = this.version === this.initialVersion - 1;
     const event = new type(
