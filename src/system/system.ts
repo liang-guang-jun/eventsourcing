@@ -2,7 +2,7 @@ import type { Application } from "../application/application.js";
 import { ConfigurationError } from "../domain/errors.js";
 import type { Persistence } from "../persistence/types.js";
 import type { Projection } from "../projection/projection.js";
-import type { ProjectionStart } from "../projection/runner.js";
+import type { PoisonDecision, ProjectionFailure, ProjectionStart } from "../projection/runner.js";
 import { Follower } from "./follower.js";
 
 export type ApplicationConstructor = new (...args: any[]) => Application;
@@ -29,6 +29,11 @@ export interface SystemProjection {
   readonly batchSize?: number;
   readonly topics?: readonly string[];
   readonly onError?: (error: unknown, projectionName: string) => void;
+  readonly onPoison?: (
+    error: unknown,
+    failure: ProjectionFailure,
+  ) => PoisonDecision | Promise<PoisonDecision>;
+  readonly maxAttempts?: number;
 }
 
 export interface SystemOptions {

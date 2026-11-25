@@ -202,6 +202,8 @@ export class SingleThreadedRunner {
       ...(spec.batchSize !== undefined ? { batchSize: spec.batchSize } : {}),
       ...(spec.topics !== undefined ? { topics: spec.topics } : {}),
       ...(spec.onError !== undefined ? { onError: spec.onError } : {}),
+      ...(spec.onPoison !== undefined ? { onPoison: spec.onPoison } : {}),
+      ...(spec.maxAttempts !== undefined ? { maxAttempts: spec.maxAttempts } : {}),
       ...(this.options.signal !== undefined ? { signal: this.options.signal } : {}),
     });
     // `start()` resolves after the tracking position is known and the loop is launched.

@@ -109,6 +109,8 @@ export type { RecordingEvent } from "./system/types.js";
 export { Projection, type ProjectionOptions } from "./projection/projection.js";
 export {
   ProjectionRunner,
+  type PoisonDecision,
+  type ProjectionFailure,
   type ProjectionRunnerOptions,
   type ProjectionSource,
   type ProjectionStart,

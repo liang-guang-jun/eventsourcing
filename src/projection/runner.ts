@@ -1,7 +1,7 @@
 import type { NotificationLog } from "../application/notification-log.js";
 import { ConfigurationError, IllegalStateError, WaitTimeoutError } from "../domain/errors.js";
 import type { Mapper } from "../persistence/mapper.js";
-import type { Persistence } from "../persistence/types.js";
+import type { Notification, Persistence } from "../persistence/types.js";
 import { delay } from "../util/delay.js";
 import { WaiterSet } from "../util/waiters.js";
 import type { Projection } from "./projection.js";
@@ -14,6 +14,16 @@ export interface ProjectionSource {
   /** The leader's persistence, which is also where the tracking row lives by default. */
   readonly persistence?: Persistence;
 }
+
+export interface ProjectionFailure {
+  readonly projectionName: string;
+  readonly notificationId: number;
+  /** Consecutive failures for this notification. */
+  readonly attempts: number;
+}
+
+/** What to do with a notification whose handler keeps failing. */
+export type PoisonDecision = "retry" | "skip" | "stop";
 
 export interface ProjectionRunnerOptions<TSchema = any> {
   readonly source: ProjectionSource;
@@ -28,6 +38,18 @@ export interface ProjectionRunnerOptions<TSchema = any> {
   readonly topics?: readonly string[];
   readonly signal?: AbortSignal;
   readonly onError?: (error: unknown, projectionName: string) => void;
+  /**
+   * Called on every handler failure. Return `skip` to advance tracking past a permanently bad
+   * notification, `stop` to end the loop, or `retry` to try again after `pollIntervalMs`.
+   *
+   * Without it the runner retries forever, which is the historical behaviour.
+   */
+  readonly onPoison?: (
+    error: unknown,
+    failure: ProjectionFailure,
+  ) => PoisonDecision | Promise<PoisonDecision>;
+  /** Optional cap for consecutive `retry` outcomes. */
+  readonly maxAttempts?: number;
 }
 
 export class ProjectionRunner<TSchema = any> {
@@ -112,29 +134,41 @@ export class ProjectionRunner<TSchema = any> {
 
   private async runLoop(start: number): Promise<void> {
     let position = start;
+    let attempts = 0;
     const batchSize = this.options.batchSize ?? 100;
     const pollIntervalMs = this.options.pollIntervalMs ?? 500;
     const topics = this.options.topics ?? this.projection.topics;
+    const maxAttempts = this.options.maxAttempts;
 
-    while (!this.signal.aborted) {
+    outer: while (!this.signal.aborted) {
+      let notifications: Notification[];
       try {
-        const notifications = await this.options.source.notificationLog.select({
+        notifications = await this.options.source.notificationLog.select({
           start: position,
           limit: batchSize,
           ...(topics !== undefined ? { topics } : {}),
         });
-
-        if (notifications.length === 0) {
-          await delay(pollIntervalMs, this.signal);
-          continue;
+      } catch (error) {
+        if (this.signal.aborted) {
+          break;
         }
+        this.options.onError?.(error, this.projection.name);
+        await delay(pollIntervalMs, this.signal);
+        continue;
+      }
 
-        for (const notification of notifications) {
-          const tracking = {
-            applicationName: this.projection.name,
-            notificationId: notification.id,
-          };
+      if (notifications.length === 0) {
+        await delay(pollIntervalMs, this.signal);
+        continue;
+      }
 
+      for (const notification of notifications) {
+        const tracking = {
+          applicationName: this.projection.name,
+          notificationId: notification.id,
+        };
+
+        try {
           await this.persistence.transaction(async (tx) => {
             const advanced = await tx.recordTracking(tracking);
             if (!advanced) {
@@ -143,16 +177,50 @@ export class ProjectionRunner<TSchema = any> {
             const event = await this.options.source.mapper.toDomainEvent(notification);
             await this.projection.processEvent(event, { tracking, tx });
           });
-
           position = notification.id + 1;
+          attempts = 0;
           this.waiters.notify();
+        } catch (error) {
+          if (this.signal.aborted) {
+            break outer;
+          }
+
+          attempts += 1;
+          this.options.onError?.(error, this.projection.name);
+
+          const decision = this.options.onPoison
+            ? await this.options.onPoison(error, {
+                projectionName: this.projection.name,
+                notificationId: notification.id,
+                attempts,
+              })
+            : "retry";
+
+          if (decision === "skip") {
+            try {
+              // Advance tracking without running the handler. The event is intentionally lost
+              // from this read model; callers should record it in their own dead-letter store.
+              await this.persistence.transaction(async (tx) => {
+                await tx.recordTracking(tracking);
+              });
+              position = notification.id + 1;
+              attempts = 0;
+              this.waiters.notify();
+              continue;
+            } catch (skipError) {
+              this.options.onError?.(skipError, this.projection.name);
+              await delay(pollIntervalMs, this.signal);
+              continue outer;
+            }
+          }
+
+          if (decision === "stop" || (maxAttempts !== undefined && attempts >= maxAttempts)) {
+            return;
+          }
+
+          await delay(pollIntervalMs, this.signal);
+          continue outer;
         }
-      } catch (error) {
-        if (this.signal.aborted) {
-          break;
-        }
-        this.options.onError?.(error, this.projection.name);
-        await delay(pollIntervalMs, this.signal);
       }
     }
   }

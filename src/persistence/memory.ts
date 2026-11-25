@@ -12,12 +12,12 @@ import type {
 } from "./types.js";
 
 export class MemoryPersistence implements Persistence {
-  private readonly streams = new Map<string, StoredEvent[]>();
-  private readonly snapshotStreams = new Map<string, Map<number, StoredEvent>>();
-  private readonly notificationList: Notification[] = [];
-  private readonly tracking = new Map<string, number>();
+  private streams = new Map<string, StoredEvent[]>();
+  private snapshotStreams = new Map<string, Map<number, StoredEvent>>();
+  private notificationList: Notification[] = [];
+  private tracking = new Map<string, number>();
   /** Commit id -> the notification ids the first attempt produced. */
-  private readonly commits = new Map<string, number[]>();
+  private commits = new Map<string, number[]>();
   private nextNotificationId = 1;
 
   async append(
@@ -131,16 +131,37 @@ export class MemoryPersistence implements Persistence {
   }
 
   async transaction<T>(fn: (tx: Tx) => Promise<T>): Promise<T> {
-    const backup = this.backup();
-    try {
-      return await fn({
-        recordTracking: async (tracking) => this.recordTracking(tracking),
-        append: (events, options) => this.appendInternal(events, options),
-      });
-    } catch (error) {
-      this.restore(backup);
-      throw error;
-    }
+    // Stage changes on a clone and adopt them only on success. Readers therefore never see
+    // uncommitted tracking/events, matching the SQL adapters.
+    const working = this.clone();
+    const result = await fn({
+      recordTracking: (tracking) => working.recordTracking(tracking),
+      append: (events, options) => working.appendInternal(events, options),
+    });
+    this.adopt(working);
+    return result;
+  }
+
+  private clone(): MemoryPersistence {
+    const copy = new MemoryPersistence();
+    copy.streams = new Map([...this.streams].map(([id, events]) => [id, [...events]]));
+    copy.snapshotStreams = new Map(
+      [...this.snapshotStreams].map(([id, snapshots]) => [id, new Map(snapshots)]),
+    );
+    copy.notificationList = [...this.notificationList];
+    copy.tracking = new Map(this.tracking);
+    copy.commits = new Map([...this.commits].map(([id, ids]) => [id, [...ids]]));
+    copy.nextNotificationId = this.nextNotificationId;
+    return copy;
+  }
+
+  private adopt(other: MemoryPersistence): void {
+    this.streams = other.streams;
+    this.snapshotStreams = other.snapshotStreams;
+    this.notificationList = other.notificationList;
+    this.tracking = other.tracking;
+    this.commits = other.commits;
+    this.nextNotificationId = other.nextNotificationId;
   }
 
   async close(): Promise<void> {
@@ -174,42 +195,6 @@ export class MemoryPersistence implements Persistence {
 
       pending.set(event.originatorId, event.originatorVersion);
     }
-  }
-
-  private backup(): {
-    streams: Map<string, StoredEvent[]>;
-    snapshotStreams: Map<string, Map<number, StoredEvent>>;
-    notificationList: Notification[];
-    tracking: Map<string, number>;
-    nextNotificationId: number;
-  } {
-    return {
-      streams: new Map([...this.streams].map(([id, events]) => [id, [...events]])),
-      snapshotStreams: new Map(
-        [...this.snapshotStreams].map(([id, snapshots]) => [id, new Map(snapshots)]),
-      ),
-      notificationList: [...this.notificationList],
-      tracking: new Map(this.tracking),
-      nextNotificationId: this.nextNotificationId,
-    };
-  }
-
-  private restore(backup: ReturnType<MemoryPersistence["backup"]>): void {
-    this.streams.clear();
-    for (const [id, events] of backup.streams) {
-      this.streams.set(id, events);
-    }
-    this.snapshotStreams.clear();
-    for (const [id, snapshots] of backup.snapshotStreams) {
-      this.snapshotStreams.set(id, snapshots);
-    }
-    this.notificationList.length = 0;
-    this.notificationList.push(...backup.notificationList);
-    this.tracking.clear();
-    for (const [name, id] of backup.tracking) {
-      this.tracking.set(name, id);
-    }
-    this.nextNotificationId = backup.nextNotificationId;
   }
 }
 

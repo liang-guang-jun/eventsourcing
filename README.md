@@ -365,6 +365,20 @@ await runner.start();
 Declaring it in `SystemOptions.projections` instead makes the projection start and stop with
 the runner, and `runner.getProjection(balances)` returns the live runner for `waitFor()`.
 
+A permanently bad notification must not stall every later event. `onPoison` receives the
+failure and the attempt count and can `retry`, `skip` (advance tracking without running the
+handler), or `stop`. `maxAttempts` caps consecutive retries:
+
+```ts
+const runner = new ProjectionRunner(new Balances(), {
+  source: app,
+  onPoison: (error, failure) =>
+    isBadData(error) ? "skip" : failure.attempts >= 600 ? "stop" : "retry",
+});
+```
+
+Skipping loses the event for that read model; record it in your own dead-letter store.
+
 If the read model lives in a different database, pass `persistence` explicitly and
 make handlers idempotent: delivery is at-least-once. Type the read model once and
 `persistence.db` needs no cast:

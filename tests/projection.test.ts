@@ -56,6 +56,32 @@ class OrderProjection extends Projection {
   }
 }
 
+class FlakyProjection extends Projection {
+  readonly seen: string[] = [];
+
+  @on(OrderPlaced)
+  whenPlaced(event: DomainEvent<{ orderId: string; amount: number }>): void {
+    if (event.data.orderId === "poison") {
+      throw new Error("poison event");
+    }
+    this.seen.push(event.data.orderId);
+  }
+}
+
+class RetryOnceProjection extends Projection {
+  attempts = 0;
+  readonly seen: string[] = [];
+
+  @on(OrderPlaced)
+  whenPlaced(event: DomainEvent<{ orderId: string; amount: number }>): void {
+    this.attempts += 1;
+    if (this.attempts === 1) {
+      throw new Error("transient");
+    }
+    this.seen.push(event.data.orderId);
+  }
+}
+
 function createOrders(persistence = new MemoryPersistence()): Orders {
   return new Orders({ name: "Orders", persistence, topics: topics() });
 }
@@ -141,6 +167,59 @@ describe("ProjectionRunner", () => {
       await orders.place("order-3", 30);
       await waitFor(() => projection.seen.length === 1);
       expect(projection.seen).toEqual(["order-3"]);
+    } finally {
+      await runner.stop();
+    }
+  });
+
+  it("skips a permanently bad notification and continues", async () => {
+    const orders = createOrders();
+    await orders.place("order-1", 10);
+    await orders.place("poison", 0);
+    await orders.place("order-2", 20);
+
+    const persistence = new MemoryPersistence();
+    const projection = new FlakyProjection();
+    const skipped: number[] = [];
+    const runner = new ProjectionRunner(projection, {
+      source: orders,
+      persistence,
+      pollIntervalMs: 5,
+      onPoison: (_error, failure) => {
+        skipped.push(failure.notificationId);
+        return "skip";
+      },
+    });
+    await runner.start();
+
+    try {
+      await runner.waitFor(3, 2_000);
+      expect(projection.seen).toEqual(["order-1", "order-2"]);
+      expect(skipped).toEqual([2]);
+      expect(await persistence.maxTrackingId("FlakyProjection")).toBe(3);
+    } finally {
+      await runner.stop();
+    }
+  });
+
+  it("retries a transient failure and then advances", async () => {
+    const orders = createOrders();
+    await orders.place("order-1", 10);
+
+    const persistence = new MemoryPersistence();
+    const projection = new RetryOnceProjection();
+    const runner = new ProjectionRunner(projection, {
+      source: orders,
+      persistence,
+      pollIntervalMs: 5,
+      onPoison: () => "retry",
+    });
+    await runner.start();
+
+    try {
+      await runner.waitFor(1, 2_000);
+      expect(projection.seen).toEqual(["order-1"]);
+      expect(projection.attempts).toBe(2);
     } finally {
       await runner.stop();
     }
