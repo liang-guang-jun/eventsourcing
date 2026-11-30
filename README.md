@@ -134,7 +134,7 @@ const persistence = await createPersistence({
 The library uses two ordered sequences and one transactional join:
 
 ```
-aggregate stream: (originator_id, originator_version) -> stored_events
+aggregate stream: (originator_id, originator_version) -> <prefix>stored_events
 notification log: every stored event also gets a notification_id
 tracking:         (application_name, notification_id) written with output events
 ```
@@ -355,12 +355,21 @@ class Balances extends Projection {
 // Standalone use is still available when you do not run a System.
 const runner = new ProjectionRunner(new Balances(), {
   source: app,
-  // `persistence` is inferred from the source; pass it only for a separate database.
+  // `persistence` is inferred from the source; pass it for a separate tracking/read-model
+  // namespace or database.
+  persistence: searchPersistence,
   startFrom: "beginning",
+  // Woken by the source's append notification; this is only the fallback poll.
   pollIntervalMs: 250,
+  // DB-only handlers can commit several notifications per transaction.
+  batchTransactionSize: 25,
 });
 await runner.start();
 ```
+
+`batchTransactionSize` defaults to `1`. A failed batch falls back to per-notification
+processing so `onPoison` still sees individual events. Use larger values only for
+handlers that do no external I/O.
 
 Declaring it in `SystemOptions.projections` instead makes the projection start and stop with
 the runner, and `runner.getProjection(balances)` returns the live runner for `waitFor()`.
@@ -484,22 +493,55 @@ map them without matching strings:
 | `EventValidationError`                     | An event payload failed its schema    | 500            |
 | `WaitTimeoutError`                         | Tracking position not reached in time | 503 / 504      |
 
+## Persistence host and namespaces
+
+A process with several bounded contexts should share one connection but keep one
+event-store namespace per context:
+
+```ts
+const host = await createPersistenceHost({ dialect: "postgres", connectionString });
+
+const catalog = await host.persistence("catalog_");
+const chat = await host.persistence("chat_");
+
+// catalog_* and chat_* have independent notification ids, tracking rows, and advisory locks.
+await catalog.append(events);
+await chat.append(otherEvents);
+
+await host.close(); // closes the shared pool; namespace close() is non-owning
+```
+
+`persistence.subscribe(listener)` wakes projections after a commit. Memory and
+SQLite provide in-process wakeups; PostgreSQL also uses `LISTEN/NOTIFY` so other
+processes wake up.
+
 ## Schema
+
+Every namespace uses the same tables with a prefix:
+
+```text
+<prefix>stored_events
+<prefix>stored_snapshots
+<prefix>tracking
+<prefix>stored_commits
+```
 
 SQLite:
 
 ```sql
-CREATE TABLE stored_events (
+CREATE TABLE catalog_stored_events (
   notification_id INTEGER PRIMARY KEY AUTOINCREMENT,
   originator_id TEXT NOT NULL,
   originator_version INTEGER NOT NULL,
   topic TEXT NOT NULL,
   state BLOB NOT NULL
 );
-CREATE UNIQUE INDEX stored_events_originator_idx
-  ON stored_events (originator_id, originator_version);
+CREATE UNIQUE INDEX catalog_stored_events_originator_idx
+  ON catalog_stored_events (originator_id, originator_version);
+CREATE INDEX catalog_stored_events_topic_idx
+  ON catalog_stored_events (topic, notification_id);
 
-CREATE TABLE stored_snapshots (
+CREATE TABLE catalog_stored_snapshots (
   originator_id TEXT NOT NULL,
   originator_version INTEGER NOT NULL,
   topic TEXT NOT NULL,
@@ -507,12 +549,12 @@ CREATE TABLE stored_snapshots (
   PRIMARY KEY (originator_id, originator_version)
 ) WITHOUT ROWID;
 
-CREATE TABLE tracking (
+CREATE TABLE catalog_tracking (
   application_name TEXT PRIMARY KEY,
   notification_id INTEGER NOT NULL
 ) WITHOUT ROWID;
 
-CREATE TABLE stored_commits (
+CREATE TABLE catalog_stored_commits (
   commit_id TEXT PRIMARY KEY,
   notification_ids TEXT NOT NULL
 ) WITHOUT ROWID;
@@ -530,7 +572,7 @@ skip an earlier committed event. The adapter prevents this by taking a
 transaction-scoped advisory lock before allocating notification ids:
 
 ```sql
-SELECT pg_advisory_xact_lock(hashtextextended('eventsourcing:public.stored_events', 0));
+SELECT pg_advisory_xact_lock(hashtextextended('eventsourcing:public.catalog_stored_events', 0));
 ```
 
 This makes the notification log single-writer per event table. That is the price

@@ -83,6 +83,7 @@ export type {
   AppendOptions,
   AppendResult,
   Notification,
+  NotificationMaxOptions,
   NotificationOptions,
   Persistence,
   ReadOptions,
@@ -117,6 +118,7 @@ export {
 } from "./projection/runner.js";
 export type { ProjectionContext } from "./projection/projection.js";
 
-export { createPersistence, type PersistenceConfig } from "./config.js";
+export { createPersistence, createPersistenceHost, type PersistenceConfig } from "./config.js";
+export type { PersistenceHost, PersistenceNamespaceOptions } from "./persistence/host.js";
 export type { SqlitePersistenceConfig } from "./sqlite.js";
 export type { PostgresPersistenceConfig } from "./postgres.js";

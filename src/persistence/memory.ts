@@ -3,6 +3,7 @@ import type { Persistence } from "./types.js";
 import type {
   AppendOptions,
   Notification,
+  NotificationMaxOptions,
   NotificationOptions,
   ReadOptions,
   StoredEvent,
@@ -18,13 +19,18 @@ export class MemoryPersistence implements Persistence {
   private tracking = new Map<string, number>();
   /** Commit id -> the notification ids the first attempt produced. */
   private commits = new Map<string, number[]>();
+  private readonly listeners = new Set<() => void>();
   private nextNotificationId = 1;
 
   async append(
     events: readonly StoredEvent[],
     options?: AppendOptions,
   ): Promise<{ notificationIds: number[]; tracking: TrackingResult }> {
-    return this.appendInternal(events, options);
+    const result = await this.appendInternal(events, options);
+    if (result.notificationIds.length > 0) {
+      this.notify();
+    }
+    return result;
   }
 
   /** @internal */
@@ -106,12 +112,29 @@ export class MemoryPersistence implements Persistence {
       .slice(0, options.limit);
   }
 
-  async maxNotificationId(): Promise<number> {
-    return this.nextNotificationId - 1;
+  async maxNotificationId(options: NotificationMaxOptions = {}): Promise<number> {
+    const topics = options.topics ? new Set(options.topics) : undefined;
+    if (topics === undefined) {
+      return this.nextNotificationId - 1;
+    }
+    let max = 0;
+    for (const notification of this.notificationList) {
+      if (topics.has(notification.topic) && notification.id > max) {
+        max = notification.id;
+      }
+    }
+    return max;
   }
 
   async maxTrackingId(applicationName: string): Promise<number | null> {
     return this.tracking.get(applicationName) ?? null;
+  }
+
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
   }
 
   async appendSnapshots(events: readonly StoredEvent[]): Promise<void> {
@@ -139,7 +162,14 @@ export class MemoryPersistence implements Persistence {
       append: (events, options) => working.appendInternal(events, options),
     });
     this.adopt(working);
+    this.notify();
     return result;
+  }
+
+  private notify(): void {
+    for (const listener of [...this.listeners]) {
+      listener();
+    }
   }
 
   private clone(): MemoryPersistence {

@@ -4,6 +4,7 @@ import { ConcurrencyError, IllegalStateError } from "./domain/errors.js";
 import type {
   AppendOptions,
   Notification,
+  NotificationMaxOptions,
   NotificationOptions,
   Persistence,
   ReadOptions,
@@ -13,6 +14,7 @@ import type {
   Tx,
 } from "./persistence/types.js";
 import { readCommit, writeCommit } from "./sql/commit-ledger.js";
+import type { PersistenceHost, PersistenceNamespaceOptions } from "./persistence/host.js";
 import {
   assertTablePrefix,
   chunk,
@@ -37,6 +39,7 @@ interface Tables {
   readonly tracking: string;
   readonly commits: string;
   readonly eventsIndex: string;
+  readonly topicIndex: string;
 }
 
 function buildTables(prefix: string): Tables {
@@ -47,6 +50,7 @@ function buildTables(prefix: string): Tables {
     tracking: `${prefix}tracking`,
     commits: `${prefix}stored_commits`,
     eventsIndex: `${prefix}stored_events_originator_idx`,
+    topicIndex: `${prefix}stored_events_topic_idx`,
   };
 }
 
@@ -82,11 +86,13 @@ class SqliteTx implements Tx {
 export class SqlitePersistence implements Persistence {
   private readonly tables: Tables;
   private readonly writeMutex = new AsyncMutex();
+  private readonly listeners = new Set<() => void>();
 
   constructor(
     readonly db: Kysely<any>,
     private readonly client: libsql.Client,
     prefix = "",
+    private readonly ownsConnection = true,
   ) {
     this.tables = buildTables(prefix);
   }
@@ -97,6 +103,7 @@ export class SqlitePersistence implements Persistence {
     const tracking = quoteIdentifier(this.tables.tracking);
     const commits = quoteIdentifier(this.tables.commits);
     const index = quoteIdentifier(this.tables.eventsIndex);
+    const topicIndex = quoteIdentifier(this.tables.topicIndex);
 
     const statements = [
       `CREATE TABLE IF NOT EXISTS ${events} (
@@ -108,6 +115,8 @@ export class SqlitePersistence implements Persistence {
       )`,
       `CREATE UNIQUE INDEX IF NOT EXISTS ${index}
         ON ${events} (originator_id, originator_version)`,
+      `CREATE INDEX IF NOT EXISTS ${topicIndex}
+        ON ${events} (topic, notification_id)`,
       `CREATE TABLE IF NOT EXISTS ${snapshots} (
         originator_id TEXT NOT NULL,
         originator_version INTEGER NOT NULL,
@@ -135,9 +144,13 @@ export class SqlitePersistence implements Persistence {
     options?: AppendOptions,
   ): Promise<{ notificationIds: number[]; tracking: TrackingResult }> {
     try {
-      return await this.writeMutex.run(() =>
+      const result = await this.writeMutex.run(() =>
         this.db.transaction().execute((trx) => this.appendIn(trx, events, options)),
       );
+      if (result.notificationIds.length > 0) {
+        this.notify();
+      }
+      return result;
     } catch (error) {
       if (isSqliteUniqueViolation(error)) {
         if (options?.commitId !== undefined) {
@@ -342,11 +355,19 @@ export class SqlitePersistence implements Persistence {
     }));
   }
 
-  async maxNotificationId(): Promise<number> {
-    const result = await sql<{ max_id: number | null }>`
+  async maxNotificationId(options: NotificationMaxOptions = {}): Promise<number> {
+    const topics = options.topics;
+    let query = sql<{ max_id: number | null }>`
       SELECT COALESCE(MAX(notification_id), 0) AS max_id
       FROM ${sql.id(this.tables.events)}
-    `.execute(this.db);
+    `;
+    if (topics && topics.length > 0) {
+      query = sql`${query} WHERE topic IN (${sql.join(
+        topics.map((topic) => sql`${topic}`),
+        sql`, `,
+      )})`;
+    }
+    const result = await query.execute(this.db);
     return Number(result.rows[0]?.max_id ?? 0);
   }
 
@@ -358,6 +379,19 @@ export class SqlitePersistence implements Persistence {
     `.execute(this.db);
     const row = result.rows[0];
     return row ? Number(row.notification_id) : null;
+  }
+
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private notify(): void {
+    for (const listener of [...this.listeners]) {
+      listener();
+    }
   }
 
   async appendSnapshots(events: readonly StoredEvent[]): Promise<void> {
@@ -414,9 +448,11 @@ export class SqlitePersistence implements Persistence {
   }
 
   async transaction<T>(fn: (tx: Tx) => Promise<T>): Promise<T> {
-    return this.writeMutex.run(() =>
+    const result = await this.writeMutex.run(() =>
       this.db.transaction().execute((trx) => fn(new SqliteTx(trx, this.tables, this))),
     );
+    this.notify();
+    return result;
   }
 
   async acquireLock(): Promise<() => Promise<void>> {
@@ -425,6 +461,10 @@ export class SqlitePersistence implements Persistence {
   }
 
   async close(): Promise<void> {
+    this.listeners.clear();
+    if (!this.ownsConnection) {
+      return;
+    }
     await this.db.destroy();
     this.client.close();
   }
@@ -446,6 +486,60 @@ export class SqlitePersistence implements Persistence {
 export async function createSqlitePersistence(
   config: SqlitePersistenceConfig,
 ): Promise<SqlitePersistence> {
+  const connection = await openSqlite(config);
+  try {
+    const persistence = new SqlitePersistence(
+      connection.db,
+      connection.client,
+      config.tablePrefix ?? "",
+      true,
+    );
+    if (config.createTables ?? true) {
+      await persistence.ensureSchema();
+    }
+    return persistence;
+  } catch (error) {
+    await connection.db.destroy().catch(() => undefined);
+    connection.client.close();
+    throw error;
+  }
+}
+
+export async function createSqlitePersistenceHost(
+  config: SqlitePersistenceConfig,
+): Promise<PersistenceHost> {
+  const { db, client } = await openSqlite(config);
+  const persistences = new Map<string, Promise<SqlitePersistence>>();
+
+  return {
+    persistence(prefix: string, options: PersistenceNamespaceOptions = {}) {
+      let persistence = persistences.get(prefix);
+      if (persistence === undefined) {
+        const created = new SqlitePersistence(db, client, prefix, false);
+        persistence = (async () => {
+          if (options.createTables ?? true) {
+            await created.ensureSchema();
+          }
+          return created;
+        })();
+        persistences.set(prefix, persistence);
+      }
+      return persistence;
+    },
+    async close() {
+      persistences.clear();
+      await db.destroy();
+      client.close();
+    },
+  };
+}
+
+interface SqliteConnection {
+  readonly client: libsql.Client;
+  readonly db: Kysely<any>;
+}
+
+async function openSqlite(config: SqlitePersistenceConfig): Promise<SqliteConnection> {
   const client = libsql.createClient({ url: config.url });
   const db = new Kysely<any>({
     dialect: new LibsqlDialect({ client }),
@@ -469,12 +563,7 @@ export async function createSqlitePersistence(
       }
       await sql.raw(`PRAGMA journal_mode = ${journalMode}`).execute(db);
     }
-
-    const persistence = new SqlitePersistence(db, client, config.tablePrefix ?? "");
-    if (config.createTables ?? true) {
-      await persistence.ensureSchema();
-    }
-    return persistence;
+    return { client, db };
   } catch (error) {
     await db.destroy().catch(() => undefined);
     client.close();

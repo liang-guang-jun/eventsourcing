@@ -54,6 +54,10 @@ export interface NotificationOptions {
   readonly inclusiveOfStart?: boolean;
 }
 
+export interface NotificationMaxOptions {
+  readonly topics?: readonly string[];
+}
+
 export interface Tx<TSchema = any> {
   /**
    * The underlying Kysely transaction for SQL adapters. Undefined for the
@@ -97,9 +101,17 @@ export interface Persistence<TSchema = any> {
 
   notifications(options: NotificationOptions): Promise<Notification[]>;
 
-  maxNotificationId(): Promise<number>;
+  maxNotificationId(options?: NotificationMaxOptions): Promise<number>;
 
   maxTrackingId(applicationName: string): Promise<number | null>;
+
+  /**
+   * Wakes the listener when new notifications have been committed.
+   *
+   * Adapters may implement this in-process only (memory/SQLite) or with a
+   * cross-process database notification mechanism (PostgreSQL LISTEN/NOTIFY).
+   */
+  subscribe?(listener: () => void): Promise<() => void> | (() => void);
 
   appendSnapshots(events: readonly StoredEvent[]): Promise<void>;
 

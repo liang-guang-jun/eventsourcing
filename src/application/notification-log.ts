@@ -1,4 +1,9 @@
-import type { Notification, NotificationOptions, Persistence } from "../persistence/types.js";
+import type {
+  Notification,
+  NotificationMaxOptions,
+  NotificationOptions,
+  Persistence,
+} from "../persistence/types.js";
 
 export interface Section {
   readonly id: string | null;
@@ -19,8 +24,8 @@ export class NotificationLog {
     return this.persistence.notifications(options);
   }
 
-  maxNotificationId(): Promise<number> {
-    return this.persistence.maxNotificationId();
+  maxNotificationId(options?: NotificationMaxOptions): Promise<number> {
+    return this.persistence.maxNotificationId(options);
   }
 
   async section(requestedSectionId: string): Promise<Section> {

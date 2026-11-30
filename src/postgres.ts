@@ -1,9 +1,10 @@
-import { Pool, type PoolConfig } from "pg";
+import { Pool, type PoolClient, type PoolConfig } from "pg";
 import { Kysely, PostgresDialect, sql } from "kysely";
 import { ConcurrencyError, IllegalStateError, RunnerLockError } from "./domain/errors.js";
 import type {
   AppendOptions,
   Notification,
+  NotificationMaxOptions,
   NotificationOptions,
   Persistence,
   ReadOptions,
@@ -13,6 +14,7 @@ import type {
   Tx,
 } from "./persistence/types.js";
 import { readCommit, writeCommit } from "./sql/commit-ledger.js";
+import type { PersistenceHost, PersistenceNamespaceOptions } from "./persistence/host.js";
 import {
   assertIdentifier,
   assertTablePrefix,
@@ -44,6 +46,16 @@ export interface PostgresPersistenceOptions {
   readonly tablePrefix?: string;
   readonly advisoryLock?: boolean;
   readonly lockTimeoutMs?: number;
+  /** @internal Shared host connections must not be destroyed by one namespace. */
+  readonly ownsDatabase?: boolean;
+  /** @internal Shared LISTEN/NOTIFY bus supplied by a persistence host. */
+  readonly notificationBus?: PostgresNotificationBus;
+  readonly ownsNotificationBus?: boolean;
+}
+
+export interface PostgresNotificationBus {
+  subscribe(payload: string, listener: () => void): Promise<() => void>;
+  close(): Promise<void>;
 }
 
 interface Tables {
@@ -52,6 +64,7 @@ interface Tables {
   readonly tracking: string;
   readonly commits: string;
   readonly eventsIndex: string;
+  readonly topicIndex: string;
 }
 
 function buildTables(prefix: string): Tables {
@@ -62,6 +75,7 @@ function buildTables(prefix: string): Tables {
     tracking: `${prefix}tracking`,
     commits: `${prefix}stored_commits`,
     eventsIndex: `${prefix}stored_events_notification_id_idx`,
+    topicIndex: `${prefix}stored_events_topic_idx`,
   };
 }
 
@@ -88,12 +102,15 @@ export class PostgresPersistence implements Persistence {
   private readonly schema: string | undefined;
   private readonly advisoryLock: boolean;
   private readonly lockTimeoutMs: number;
+  private readonly listeners = new Set<() => void>();
+  private readonly notificationChannel: string;
 
   constructor(private readonly options: PostgresPersistenceOptions) {
     this.tables = buildTables(options.tablePrefix ?? "");
     this.schema = options.schema;
     this.advisoryLock = options.advisoryLock ?? true;
     this.lockTimeoutMs = options.lockTimeoutMs ?? 2000;
+    this.notificationChannel = notificationChannelName(options.schema);
   }
 
   get db(): Kysely<any> {
@@ -103,7 +120,6 @@ export class PostgresPersistence implements Persistence {
   async ensureSchema(): Promise<void> {
     if (this.schema) {
       assertIdentifier(this.schema, "schema");
-      await sql.raw(`CREATE SCHEMA IF NOT EXISTS ${quoteIdentifier(this.schema)}`).execute(this.db);
     }
 
     const events = this.tableSql(this.tables.events);
@@ -111,6 +127,7 @@ export class PostgresPersistence implements Persistence {
     const tracking = this.tableSql(this.tables.tracking);
     const commits = this.tableSql(this.tables.commits);
     const index = quoteIdentifier(this.tables.eventsIndex);
+    const topicIndex = quoteIdentifier(this.tables.topicIndex);
 
     const statements = [
       `CREATE TABLE IF NOT EXISTS ${events} (
@@ -123,6 +140,8 @@ export class PostgresPersistence implements Persistence {
       )`,
       `CREATE UNIQUE INDEX IF NOT EXISTS ${index}
         ON ${events} (notification_id ASC)`,
+      `CREATE INDEX IF NOT EXISTS ${topicIndex}
+        ON ${events} (topic, notification_id)`,
       `CREATE TABLE IF NOT EXISTS ${snapshots} (
         originator_id text NOT NULL,
         originator_version bigint NOT NULL,
@@ -140,9 +159,20 @@ export class PostgresPersistence implements Persistence {
       )`,
     ];
 
-    for (const statement of statements) {
-      await sql.raw(statement).execute(this.db);
-    }
+    await this.db.transaction().execute(async (trx) => {
+      // Several processes (for example Next.js build workers) may create the same
+      // namespace concurrently. Serialize DDL per schema to avoid duplicate pg_type rows.
+      if (this.options.pool !== undefined) {
+        const lockKey = `eventsourcing:schema:${this.schema ?? "public"}`;
+        await sql`SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`.execute(trx);
+      }
+      if (this.schema) {
+        await sql.raw(`CREATE SCHEMA IF NOT EXISTS ${quoteIdentifier(this.schema)}`).execute(trx);
+      }
+      for (const statement of statements) {
+        await sql.raw(statement).execute(trx);
+      }
+    });
   }
 
   async append(
@@ -150,7 +180,13 @@ export class PostgresPersistence implements Persistence {
     options?: AppendOptions,
   ): Promise<{ notificationIds: number[]; tracking: TrackingResult }> {
     try {
-      return await this.db.transaction().execute((trx) => this.appendIn(trx, events, options));
+      const result = await this.db
+        .transaction()
+        .execute((trx) => this.appendIn(trx, events, options));
+      if (result.notificationIds.length > 0) {
+        this.notify();
+      }
+      return result;
     } catch (error) {
       if (isPostgresUniqueViolation(error)) {
         // A concurrent retry may have written the same commit first: return its rows.
@@ -209,6 +245,10 @@ export class PostgresPersistence implements Persistence {
     }
 
     const notificationIds = await this.insertEvents(db, events);
+
+    if (notificationIds.length > 0) {
+      await sql`SELECT pg_notify(${this.notificationChannel}, ${this.tables.events})`.execute(db);
+    }
 
     if (options?.commitId !== undefined) {
       await writeCommit(db, this.tables.commits, options.commitId, notificationIds);
@@ -373,11 +413,19 @@ export class PostgresPersistence implements Persistence {
     }));
   }
 
-  async maxNotificationId(): Promise<number> {
-    const result = await sql<{ max_id: string | number | null }>`
+  async maxNotificationId(options: NotificationMaxOptions = {}): Promise<number> {
+    const topics = options.topics;
+    let query = sql<{ max_id: string | number | null }>`
       SELECT COALESCE(MAX(notification_id), 0) AS max_id
       FROM ${this.tableId(this.tables.events)}
-    `.execute(this.db);
+    `;
+    if (topics && topics.length > 0) {
+      query = sql`${query} WHERE topic IN (${sql.join(
+        topics.map((topic) => sql`${topic}`),
+        sql`, `,
+      )})`;
+    }
+    const result = await query.execute(this.db);
     return Number(result.rows[0]?.max_id ?? 0);
   }
 
@@ -389,6 +437,23 @@ export class PostgresPersistence implements Persistence {
     `.execute(this.db);
     const row = result.rows[0];
     return row ? Number(row.notification_id) : null;
+  }
+
+  async subscribe(listener: () => void): Promise<() => void> {
+    this.listeners.add(listener);
+    const unsubscribeBus = this.options.notificationBus
+      ? await this.options.notificationBus.subscribe(this.tables.events, listener)
+      : undefined;
+    return () => {
+      this.listeners.delete(listener);
+      unsubscribeBus?.();
+    };
+  }
+
+  private notify(): void {
+    for (const listener of [...this.listeners]) {
+      listener();
+    }
   }
 
   async appendSnapshots(events: readonly StoredEvent[]): Promise<void> {
@@ -445,7 +510,9 @@ export class PostgresPersistence implements Persistence {
   }
 
   async transaction<T>(fn: (tx: Tx) => Promise<T>): Promise<T> {
-    return this.db.transaction().execute((trx) => fn(new PostgresTx(trx, this)));
+    const result = await this.db.transaction().execute((trx) => fn(new PostgresTx(trx, this)));
+    this.notify();
+    return result;
   }
 
   async acquireLock(name: string): Promise<() => Promise<void>> {
@@ -483,7 +550,13 @@ export class PostgresPersistence implements Persistence {
   }
 
   async close(): Promise<void> {
-    await this.db.destroy();
+    this.listeners.clear();
+    if (this.options.ownsNotificationBus) {
+      await this.options.notificationBus?.close();
+    }
+    if (this.options.ownsDatabase ?? true) {
+      await this.db.destroy();
+    }
   }
 
   /** @internal */
@@ -514,24 +587,18 @@ export class PostgresPersistence implements Persistence {
 export async function createPostgresPersistence(
   config: PostgresPersistenceConfig,
 ): Promise<PostgresPersistence> {
-  const poolConfig: PoolConfig = {
-    ...config.pool,
-    ...(config.connectionString !== undefined ? { connectionString: config.connectionString } : {}),
-    ...(config.host !== undefined ? { host: config.host } : {}),
-    ...(config.port !== undefined ? { port: config.port } : {}),
-    ...(config.user !== undefined ? { user: config.user } : {}),
-    ...(config.password !== undefined ? { password: config.password } : {}),
-    ...(config.database !== undefined ? { database: config.database } : {}),
-  };
-
-  const pool = new Pool(poolConfig);
+  const pool = new Pool(buildPoolConfig(config));
   const db = new Kysely<any>({
     dialect: new PostgresDialect({ pool }),
   });
+  const notificationBus = new PoolNotificationBus(pool, notificationChannelName(config.schema));
 
   const persistence = new PostgresPersistence({
     db,
     pool,
+    ownsDatabase: true,
+    notificationBus,
+    ownsNotificationBus: true,
     ...(config.schema !== undefined ? { schema: config.schema } : {}),
     ...(config.tablePrefix !== undefined ? { tablePrefix: config.tablePrefix } : {}),
     ...(config.advisoryLock !== undefined ? { advisoryLock: config.advisoryLock } : {}),
@@ -542,4 +609,147 @@ export async function createPostgresPersistence(
     await persistence.ensureSchema();
   }
   return persistence;
+}
+
+export async function createPostgresPersistenceHost(
+  config: PostgresPersistenceConfig,
+): Promise<PersistenceHost> {
+  const pool = new Pool(buildPoolConfig(config));
+  const db = new Kysely<any>({
+    dialect: new PostgresDialect({ pool }),
+  });
+  const notificationBus = new PoolNotificationBus(pool, notificationChannelName(config.schema));
+  const persistences = new Map<string, Promise<PostgresPersistence>>();
+
+  return {
+    persistence(prefix: string, options: PersistenceNamespaceOptions = {}) {
+      let persistence = persistences.get(prefix);
+      if (persistence === undefined) {
+        const created = new PostgresPersistence({
+          db,
+          pool,
+          ownsDatabase: false,
+          notificationBus,
+          ownsNotificationBus: false,
+          ...(config.schema !== undefined ? { schema: config.schema } : {}),
+          tablePrefix: prefix,
+          ...(config.advisoryLock !== undefined ? { advisoryLock: config.advisoryLock } : {}),
+          ...(config.lockTimeoutMs !== undefined ? { lockTimeoutMs: config.lockTimeoutMs } : {}),
+        });
+        persistence = (async () => {
+          if (options.createTables ?? true) {
+            await created.ensureSchema();
+          }
+          return created;
+        })();
+        persistences.set(prefix, persistence);
+      }
+      return persistence;
+    },
+    async close() {
+      persistences.clear();
+      await notificationBus.close();
+      await db.destroy();
+    },
+  };
+}
+
+function buildPoolConfig(config: PostgresPersistenceConfig): PoolConfig {
+  return {
+    ...config.pool,
+    ...(config.connectionString !== undefined ? { connectionString: config.connectionString } : {}),
+    ...(config.host !== undefined ? { host: config.host } : {}),
+    ...(config.port !== undefined ? { port: config.port } : {}),
+    ...(config.user !== undefined ? { user: config.user } : {}),
+    ...(config.password !== undefined ? { password: config.password } : {}),
+    ...(config.database !== undefined ? { database: config.database } : {}),
+  };
+}
+
+function notificationChannelName(schema: string | undefined): string {
+  const name = `eventsourcing_${schema ?? "public"}`.replace(/[^A-Za-z0-9_]/g, "_");
+  return name.slice(0, 63);
+}
+
+class PoolNotificationBus implements PostgresNotificationBus {
+  private client: PoolClient | undefined;
+  private connecting: Promise<void> | undefined;
+  private readonly listeners = new Map<string, Set<() => void>>();
+
+  constructor(
+    private readonly pool: Pool,
+    private readonly channel: string,
+  ) {}
+
+  async subscribe(payload: string, listener: () => void): Promise<() => void> {
+    await this.ensureListening();
+    let listeners = this.listeners.get(payload);
+    if (listeners === undefined) {
+      listeners = new Set();
+      this.listeners.set(payload, listeners);
+    }
+    listeners.add(listener);
+    return () => {
+      const current = this.listeners.get(payload);
+      current?.delete(listener);
+      if (current?.size === 0) {
+        this.listeners.delete(payload);
+      }
+    };
+  }
+
+  async close(): Promise<void> {
+    this.listeners.clear();
+    const client = this.client;
+    this.client = undefined;
+    this.connecting = undefined;
+    if (client !== undefined) {
+      try {
+        await client.query("UNLISTEN *");
+      } finally {
+        client.release();
+      }
+    }
+  }
+
+  private async ensureListening(): Promise<void> {
+    if (this.client !== undefined) {
+      return;
+    }
+    this.connecting ??= this.connect();
+    try {
+      await this.connecting;
+    } finally {
+      this.connecting = undefined;
+    }
+  }
+
+  private async connect(): Promise<void> {
+    const client = await this.pool.connect();
+    try {
+      client.on("notification", (message) => {
+        if (message.payload === undefined) {
+          return;
+        }
+        const listeners = this.listeners.get(message.payload);
+        if (listeners === undefined) {
+          return;
+        }
+        for (const listener of [...listeners]) {
+          listener();
+        }
+      });
+      client.on("error", () => {
+        if (this.client === client) {
+          this.client = undefined;
+        }
+        client.release(true);
+      });
+      await client.query(`LISTEN ${quoteIdentifier(this.channel)}`);
+      this.client = client;
+    } catch (error) {
+      client.release(true);
+      throw error;
+    }
+  }
 }

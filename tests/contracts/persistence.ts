@@ -261,6 +261,40 @@ export function runPersistenceContract(name: string, options: PersistenceContrac
       expect(await persistence.maxTrackingId("projection")).toBeNull();
     });
 
+    it("finds the maximum notification id for topics", async () => {
+      await persistence.append([
+        event("a", 1, "topic.A"),
+        event("a", 2, "topic.B"),
+        event("a", 3, "topic.A"),
+      ]);
+
+      expect(await persistence.maxNotificationId({ topics: ["topic.A"] })).toBe(3);
+      expect(await persistence.maxNotificationId({ topics: ["topic.B"] })).toBe(2);
+      expect(await persistence.maxNotificationId({ topics: ["topic.C"] })).toBe(0);
+    });
+
+    it("wakes subscribers after a commit, not after a rollback", async () => {
+      let wakes = 0;
+      const unsubscribe = await persistence.subscribe?.(() => {
+        wakes += 1;
+      });
+
+      await persistence.append([event("a", 1)]);
+      expect(wakes).toBe(1);
+
+      await expect(
+        persistence.transaction(async (tx) => {
+          await tx.append([event("a", 2)]);
+          throw new Error("rollback");
+        }),
+      ).rejects.toThrow("rollback");
+      expect(wakes).toBe(1);
+
+      await unsubscribe?.();
+      await persistence.append([event("b", 1)]);
+      expect(wakes).toBe(1);
+    });
+
     it("collapses a retried commit into the original rows", async () => {
       const first = await persistence.append([event("a", 1), event("a", 2)], {
         commitId: "cmd-1",
